@@ -19,6 +19,13 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { format } from 'date-fns';
 import { id as idLocale } from 'date-fns/locale';
+import {
+  isMapAlive,
+  safeFitBounds,
+  safeInvalidateSize,
+  safeRemoveMap,
+  safeSetView,
+} from '@/lib/leaflet-safe';
 
 const typeIcons: Record<string, React.ReactNode> = {
   vehicle: <Car className="w-5 h-5" />,
@@ -80,9 +87,31 @@ export default function DeviceDetail() {
     return Math.round(dist * 10) / 10;
   }, [locationHistory]);
 
+  // Cleanup mini-map on unmount or when leaving history tab
+  useEffect(() => {
+    if (detailTab !== 'history' && miniMapRef.current) {
+      safeRemoveMap(miniMapRef.current);
+      miniMapRef.current = null;
+    }
+  }, [detailTab]);
+
+  useEffect(() => {
+    return () => {
+      if (miniMapRef.current) {
+        safeRemoveMap(miniMapRef.current);
+        miniMapRef.current = null;
+      }
+    };
+  }, []);
+
   // Leaflet Mini Map lifecycle when history tab is active
   useEffect(() => {
     if (!L || detailTab !== 'history' || !miniMapContainerRef.current) return;
+
+    if (miniMapRef.current && !isMapAlive(miniMapRef.current)) {
+      safeRemoveMap(miniMapRef.current);
+      miniMapRef.current = null;
+    }
 
     if (!miniMapRef.current) {
       const map = L.map(miniMapContainerRef.current, {
@@ -101,8 +130,10 @@ export default function DeviceDetail() {
     }
 
     const map = miniMapRef.current;
+    if (!isMapAlive(map)) return;
+
     const timer = setTimeout(() => {
-      map.invalidateSize();
+      safeInvalidateSize(map);
     }, 150);
 
     // Clear previous vector layers
@@ -173,9 +204,9 @@ export default function DeviceDetail() {
         .addTo(map)
         .bindPopup(`<b>Posisi Terkini</b><br/>${format(new Date(endPt.timestamp), 'dd MMM, HH:mm:ss', { locale: idLocale })}`);
 
-      map.fitBounds(polyline.getBounds(), { padding: [25, 25] });
+      safeFitBounds(map, polyline.getBounds(), { padding: [25, 25] });
     } else if (device?.lastLatitude && device?.lastLongitude) {
-      map.setView([device.lastLatitude, device.lastLongitude], 14);
+      safeSetView(map, [device.lastLatitude, device.lastLongitude], 14);
     }
 
     return () => clearTimeout(timer);
@@ -375,8 +406,8 @@ export default function DeviceDetail() {
                     <div
                       key={loc.id}
                       onClick={() => {
-                        if (L && miniMapRef.current) {
-                          miniMapRef.current.setView([loc.latitude, loc.longitude], 15, { animate: true });
+                        if (L && isMapAlive(miniMapRef.current)) {
+                          safeSetView(miniMapRef.current, [loc.latitude, loc.longitude], 15, { animate: true });
                           L.popup()
                             .setLatLng([loc.latitude, loc.longitude])
                             .setContent(`<b>Titik #${i + 1}</b><br/>Waktu: ${format(new Date(loc.timestamp), 'HH:mm:ss')}<br/>Kec: ${Math.round(loc.speed)} km/h`)

@@ -29,7 +29,8 @@ model Fleet {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  devices Device[]
+  devices   Device[]
+  geofences Geofence[]
 }
 
 model Device {
@@ -82,20 +83,26 @@ model LocationRecord {
 }
 
 model Geofence {
-  id        String   @id @default(cuid())
-  name      String
-  deviceId  String
-  latitude  Float
-  longitude Float
-  radius    Float    @default(500)
-  type      String   @default("both")
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
+  id          String   @id @default(cuid())
+  name        String
+  shape       String   @default("circle") // circle, polygon
+  deviceId    String?
+  fleetId     String?
+  latitude    Float
+  longitude   Float
+  radius      Float    @default(500)
+  coordinates Json?    // Array of [lat, lng] pairs for polygon
+  color       String   @default("#ef4444")
+  type        String   @default("both")   // enter, exit, both
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
 
-  device Device  @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  device Device? @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  fleet  Fleet?  @relation(fields: [fleetId], references: [id], onDelete: SetNull)
   alerts Alert[]
 
   @@index([deviceId])
+  @@index([fleetId])
 }
 
 model Alert {

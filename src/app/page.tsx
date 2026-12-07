@@ -9,7 +9,8 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   Monitor, Bell, MapPin, Plus,
   Menu, X, Satellite, LogOut, User, FileText,
-  Truck, Users, Building2, ChevronDown, Radio, Route, Navigation, MapPinned,
+  Truck, Users, Building2, ChevronDown, Radio, Route, Navigation, MapPinned, ShieldCheck,
+  Pin, PinOff, PanelLeftOpen, PanelLeftClose,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { io, Socket } from 'socket.io-client';
@@ -67,7 +68,7 @@ const DeviceManagementPanel = dynamic(() => import('@/components/gps/device-mana
   loading: () => <div className="flex-1 flex items-center justify-center"><div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" /></div>,
 });
 
-const FleetManagementPanel = dynamic(() => import('@/components/gps/fleet-management-panel'), {
+const FleetManagementPanel = dynamic(() => import('@/components/gps/fleet-hub-panel'), {
   loading: () => <div className="flex-1 flex items-center justify-center"><div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" /></div>,
 });
 
@@ -75,11 +76,16 @@ const ServerLogsPanel = dynamic(() => import('@/components/gps/server-logs-panel
   loading: () => <div className="flex-1 flex items-center justify-center"><div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" /></div>,
 });
 
+const RoleManagementPanel = dynamic(() => import('@/components/gps/role-management-panel'), {
+  loading: () => <div className="flex-1 flex items-center justify-center"><div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" /></div>,
+});
+
 interface NavTabItem {
-  value: 'monitor' | 'report' | 'route' | 'device' | 'fleet' | 'server-logs' | 'account';
+  value: 'monitor' | 'report' | 'route' | 'device' | 'fleet' | 'server-logs' | 'account' | 'roles';
   label: string;
   icon: typeof Monitor;
   iconUrl?: string;
+  superAdminOnly?: boolean;
 }
 
 const NAV_TABS: NavTabItem[] = [
@@ -87,9 +93,10 @@ const NAV_TABS: NavTabItem[] = [
   { value: 'report', label: 'Riwayat', icon: Route, iconUrl: '/icon/riwayat.png' },
   { value: 'route', label: 'Rute', icon: Navigation, iconUrl: '/icon/riwayat.png' },
   { value: 'device', label: 'Perangkat', icon: Truck, iconUrl: '/icon/perangkat.png' },
-  { value: 'fleet', label: 'Armada', icon: Building2, iconUrl: '/icon/armada.png' },
+  { value: 'fleet', label: 'Fleet', icon: Building2, iconUrl: '/icon/armada.png' },
   { value: 'server-logs', label: 'Data Masuk', icon: Radio },
   { value: 'account', label: 'Akun', icon: Users, iconUrl: '/icon/user.png' },
+  { value: 'roles', label: 'User Role', icon: ShieldCheck, superAdminOnly: true },
 ];
 
 export default function GPSTrackerPage() {
@@ -102,11 +109,49 @@ export default function GPSTrackerPage() {
     activeNavTab, setActiveNavTab,
   } = useGPSStore();
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarPinned, setSidebarPinned] = useState(false);
+  const [sidebarHovered, setSidebarHovered] = useState(false);
+  const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
   const socketRef = useRef<Socket | null>(null);
+
+  const isDesktopSidebarExpanded = sidebarPinned || sidebarHovered;
+
+  const handleSidebarMouseEnter = () => {
+    if (hoverCloseTimerRef.current) {
+      clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+    setSidebarHovered(true);
+  };
+
+  const handleSidebarMouseLeave = () => {
+    if (sidebarPinned) return;
+    if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
+    hoverCloseTimerRef.current = setTimeout(() => {
+      setSidebarHovered(false);
+    }, 300);
+  };
+
+  // Auto-minimize mobile drawer & unpinned desktop sidebar when a device is selected
+  useEffect(() => {
+    if (selectedDeviceId) {
+      setSidebarOpen(false);
+      if (!sidebarPinned) {
+        setSidebarHovered(false);
+      }
+    }
+  }, [selectedDeviceId, sidebarPinned]);
+
+  // Cleanup hover timer
+  useEffect(() => {
+    return () => {
+      if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
+    };
+  }, []);
 
   // Track current user and devices in refs for realtime socket scoping
   const currentUserRef = useRef(currentUser);
@@ -114,12 +159,19 @@ export default function GPSTrackerPage() {
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
 
-  // Client-side mount detection for auth gate
-  useEffect(() => { setMounted(true); }, []);
+  // Client-side mount detection for auth gate + close sidebar by default on mobile
+  useEffect(() => {
+    setMounted(true);
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setSidebarOpen(false);
+    }
+  }, []);
 
-  // Redirect regular user if they are on an admin tab
+  // Redirect if user does not have access to the active tab
   useEffect(() => {
     if (currentUser?.role === 'user' && !['monitor', 'report', 'route'].includes(activeNavTab)) {
+      setActiveNavTab('monitor');
+    } else if (activeNavTab === 'roles' && currentUser?.role !== 'super_admin') {
       setActiveNavTab('monitor');
     }
   }, [currentUser?.role, activeNavTab, setActiveNavTab]);
@@ -163,50 +215,140 @@ export default function GPSTrackerPage() {
     fetchData();
   }, [isAuthenticated, currentUser?.id, currentUser?.role, setDevices, setStats, setAlerts, setGeofences, setMarkers]);
 
-  // Connect to WebSocket (only when authenticated)
+  // Connect to WebSocket only when gateway service is reachable (prevents console spam when offline)
   useEffect(() => {
     if (!isAuthenticated) return;
-    const socketUrl = process.env.NEXT_PUBLIC_SOCKET_URL || (typeof window !== 'undefined'
-      ? `${window.location.protocol}//${window.location.hostname}:3002`
-      : 'http://localhost:3002');
-    const socket = io(socketUrl, { transports: ['websocket', 'polling'], reconnectionAttempts: 10, reconnectionDelay: 2000 });
-    socketRef.current = socket;
-    socket.on('connect', () => console.log('Connected to Teltonika GPS gateway service at', socketUrl));
-    socket.on('initial-positions', (positions: Array<{
-      deviceId: string; latitude: number; longitude: number; speed: number; heading: number; batteryLevel: number;
-    }>) => {
-      const isUser = currentUserRef.current?.role === 'user';
-      const myDeviceIds = new Set(devicesRef.current.map((d) => d.id));
-      positions.forEach((pos) => {
-        if (!isUser || myDeviceIds.has(pos.deviceId)) {
-          updateDevicePosition(pos);
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeSocket: Socket | null = null;
+
+    const socketUrl =
+      process.env.NEXT_PUBLIC_SOCKET_URL ||
+      (typeof window !== 'undefined'
+        ? `${window.location.protocol}//${window.location.hostname}:3002`
+        : 'http://localhost:3002');
+
+    const connectIfGatewayOnline = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch('/api/gateway-status', { cache: 'no-store' });
+        if (!res.ok) throw new Error('gateway-status failed');
+        const data = await res.json();
+        if (!data?.online || cancelled) {
+          // Gateway offline — rely on 3s HTTP polling fallback and re-check quietly every 30s
+          if (!cancelled) {
+            retryTimer = setTimeout(connectIfGatewayOnline, 30000);
+          }
+          return;
+        }
+      } catch {
+        if (!cancelled) {
+          retryTimer = setTimeout(connectIfGatewayOnline, 30000);
+        }
+        return;
+      }
+
+      if (cancelled) return;
+
+      const socket = io(socketUrl, {
+        transports: ['websocket', 'polling'],
+        reconnectionAttempts: 3,
+        reconnectionDelay: 3000,
+      });
+      activeSocket = socket;
+      socketRef.current = socket;
+
+      socket.on('connect', () =>
+        console.log('Connected to Teltonika GPS gateway service at', socketUrl)
+      );
+      socket.on(
+        'initial-positions',
+        (
+          positions: Array<{
+            deviceId: string;
+            latitude: number;
+            longitude: number;
+            speed: number;
+            heading: number;
+            batteryLevel: number;
+          }>
+        ) => {
+          const isUser = currentUserRef.current?.role === 'user';
+          const myDeviceIds = new Set(devicesRef.current.map((d) => d.id));
+          positions.forEach((pos) => {
+            if (!isUser || myDeviceIds.has(pos.deviceId)) {
+              updateDevicePosition(pos);
+            }
+          });
+        }
+      );
+      socket.on(
+        'location-updates',
+        (
+          updates: Array<{
+            deviceId: string;
+            latitude: number;
+            longitude: number;
+            speed: number;
+            heading: number;
+            batteryLevel: number;
+          }>
+        ) => {
+          const isUser = currentUserRef.current?.role === 'user';
+          const myDeviceIds = new Set(devicesRef.current.map((d) => d.id));
+          const filtered = isUser
+            ? updates.filter((u) => myDeviceIds.has(u.deviceId))
+            : updates;
+          filtered.forEach((update) => updateDevicePosition(update));
+          const handler = (window as unknown as Record<string, unknown>)
+            .__mapRealtimeHandler as ((updates: unknown[]) => void) | undefined;
+          if (handler) handler(filtered);
+        }
+      );
+      socket.on(
+        'location_update',
+        (telemetry: {
+          deviceId: string;
+          latitude: number;
+          longitude: number;
+          speed: number;
+          heading: number;
+          batteryLevel: number;
+        }) => {
+          const isUser = currentUserRef.current?.role === 'user';
+          const myDeviceIds = new Set(devicesRef.current.map((d) => d.id));
+          if (!isUser || myDeviceIds.has(telemetry.deviceId)) {
+            updateDevicePosition(telemetry);
+            const handler = (window as unknown as Record<string, unknown>)
+              .__mapRealtimeHandler as ((updates: unknown[]) => void) | undefined;
+            if (handler) handler([telemetry]);
+          }
+        }
+      );
+      socket.on('disconnect', () => {
+        console.log('Disconnected from Teltonika GPS gateway service');
+      });
+      socket.io.on('reconnect_failed', () => {
+        socket.disconnect();
+        activeSocket = null;
+        socketRef.current = null;
+        if (!cancelled) {
+          retryTimer = setTimeout(connectIfGatewayOnline, 30000);
         }
       });
-    });
-    socket.on('location-updates', (updates: Array<{
-      deviceId: string; latitude: number; longitude: number; speed: number; heading: number; batteryLevel: number;
-    }>) => {
-      const isUser = currentUserRef.current?.role === 'user';
-      const myDeviceIds = new Set(devicesRef.current.map((d) => d.id));
-      const filtered = isUser ? updates.filter((u) => myDeviceIds.has(u.deviceId)) : updates;
-      filtered.forEach((update) => updateDevicePosition(update));
-      const handler = (window as unknown as Record<string, unknown>).__mapRealtimeHandler as ((updates: unknown[]) => void) | undefined;
-      if (handler) handler(filtered);
-    });
-    socket.on('location_update', (telemetry: {
-      deviceId: string; latitude: number; longitude: number; speed: number; heading: number; batteryLevel: number;
-    }) => {
-      const isUser = currentUserRef.current?.role === 'user';
-      const myDeviceIds = new Set(devicesRef.current.map((d) => d.id));
-      if (!isUser || myDeviceIds.has(telemetry.deviceId)) {
-        updateDevicePosition(telemetry);
-        const handler = (window as unknown as Record<string, unknown>).__mapRealtimeHandler as ((updates: unknown[]) => void) | undefined;
-        if (handler) handler([telemetry]);
+    };
+
+    connectIfGatewayOnline();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (activeSocket) {
+        activeSocket.disconnect();
+        activeSocket = null;
       }
-    });
-    socket.on('disconnect', () => console.log('Disconnected from Teltonika GPS gateway service'));
-    socket.on('connect_error', (error) => console.warn('WebSocket connection error:', error.message));
-    return () => { socket.disconnect(); };
+      socketRef.current = null;
+    };
   }, [isAuthenticated, updateDevicePosition]);
 
   // Realtime Polling Fallback: Always poll latest device positions every 3 seconds with user scoping
@@ -290,41 +432,155 @@ export default function GPSTrackerPage() {
     switch (activeNavTab) {
       case 'monitor':
         return (
-          <div className="flex-1 flex flex-col md:flex-row relative overflow-hidden">
-            <aside className={`absolute md:relative z-40 h-full w-80 bg-background border-r flex flex-col transition-transform duration-300 shrink-0 ${
-              sidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0 md:w-0 md:border-0 md:overflow-hidden'
-            }`}>
-              <div className="p-3 border-b shrink-0">
-                <Tabs value={sidebarTab} onValueChange={(v) => setSidebarTab(v as typeof sidebarTab)}>
-                  <TabsList className="w-full h-8 grid grid-cols-4">
-                    <TabsTrigger value="devices" className="text-[10px] gap-1 h-7 px-1">
-                      <img src="/icon/perangkat.png" alt="Perangkat" className="w-3.5 h-3.5 object-contain" />
-                      <span className="hidden sm:inline">Perangkat</span>
-                    </TabsTrigger>
-                    <TabsTrigger value="alerts" className="text-[10px] gap-1 h-7 px-1 relative">
-                      <Bell className="w-3 h-3" /><span className="hidden sm:inline">Notif</span>
-                      {unreadCount > 0 && <Badge variant="destructive" className="absolute -top-1 -right-1 h-3.5 min-w-3.5 text-[8px] px-1">{unreadCount}</Badge>}
-                    </TabsTrigger>
-                    <TabsTrigger value="geofences" className="text-[10px] gap-1 h-7 px-1">
-                      <MapPin className="w-3 h-3" /><span className="hidden sm:inline">Geofence</span>
-                    </TabsTrigger>
-                    <TabsTrigger value="markers" className="text-[10px] gap-1 h-7 px-1">
-                      <MapPinned className="w-3 h-3 text-sky-500" /><span className="hidden sm:inline">Penanda</span>
-                    </TabsTrigger>
-                  </TabsList>
-                </Tabs>
-              </div>
-              <div className="flex-1 overflow-hidden p-3">
-                {sidebarTab === 'devices' && <DeviceList />}
-                {sidebarTab === 'alerts' && <AlertsPanel />}
-                {sidebarTab === 'geofences' && <GeofencesPanel />}
-                {sidebarTab === 'markers' && <MarkersPanel />}
-                {sidebarTab === 'add-device' && <AddDeviceDialog />}
+          <div className="flex-1 flex flex-col md:flex-row relative min-h-0 overflow-hidden">
+            {/* Mobile backdrop when sidebar drawer is open */}
+            {sidebarOpen && (
+              <div
+                onClick={() => setSidebarOpen(false)}
+                className="fixed inset-0 bg-black/40 z-[550] md:hidden"
+              />
+            )}
+            <aside
+              onMouseEnter={handleSidebarMouseEnter}
+              onMouseLeave={handleSidebarMouseLeave}
+              className={`absolute inset-y-0 left-0 md:relative z-[600] md:z-20 h-full bg-background border-r shadow-xl md:shadow-none flex flex-col transition-all duration-200 ease-out shrink-0 ${
+                sidebarOpen ? 'translate-x-0 w-80 max-w-[85vw]' : '-translate-x-full md:translate-x-0'
+              } ${
+                isDesktopSidebarExpanded ? 'md:w-80' : 'md:w-14'
+              }`}
+            >
+              {/* Minimized Desktop Icon Rail (visible on desktop when auto-minimized) */}
+              {!isDesktopSidebarExpanded && (
+                <div className="hidden md:flex flex-col items-center py-2.5 gap-2 h-full w-14">
+                  <button
+                    type="button"
+                    onClick={() => setSidebarPinned(true)}
+                    className="w-9 h-9 rounded-lg border bg-muted/40 hover:bg-muted flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                    title="Buka & Pin Sidebar"
+                  >
+                    <PanelLeftOpen className="w-4 h-4" />
+                  </button>
+                  <div className="w-7 h-px bg-border my-0.5" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSidebarTab('devices');
+                      setSidebarHovered(true);
+                    }}
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      sidebarTab === 'devices'
+                        ? 'bg-primary text-primary-foreground shadow-xs'
+                        : 'hover:bg-muted text-muted-foreground hover:text-foreground'
+                    }`}
+                    title="Perangkat"
+                  >
+                    <img src="/icon/perangkat.png" alt="Perangkat" className="w-4 h-4 object-contain" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSidebarTab('alerts');
+                      setSidebarHovered(true);
+                    }}
+                    className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      sidebarTab === 'alerts'
+                        ? 'bg-primary text-primary-foreground shadow-xs'
+                        : 'hover:bg-muted text-muted-foreground hover:text-foreground'
+                    }`}
+                    title="Notifikasi"
+                  >
+                    <Bell className="w-4 h-4" />
+                    {unreadCount > 0 && (
+                      <Badge variant="destructive" className="absolute -top-1 -right-1 h-4 min-w-4 text-[8px] px-1">
+                        {unreadCount}
+                      </Badge>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSidebarTab('geofences');
+                      setSidebarHovered(true);
+                    }}
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      sidebarTab === 'geofences'
+                        ? 'bg-primary text-primary-foreground shadow-xs'
+                        : 'hover:bg-muted text-muted-foreground hover:text-foreground'
+                    }`}
+                    title="Geofence"
+                  >
+                    <MapPin className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSidebarTab('markers');
+                      setSidebarHovered(true);
+                    }}
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      sidebarTab === 'markers'
+                        ? 'bg-primary text-primary-foreground shadow-xs'
+                        : 'hover:bg-muted text-muted-foreground hover:text-foreground'
+                    }`}
+                    title="Penanda"
+                  >
+                    <MapPinned className="w-4 h-4 text-sky-500" />
+                  </button>
+                </div>
+              )}
+
+              {/* Full Expanded Sidebar Content (always shown on mobile drawer; shown on desktop when hovered or pinned) */}
+              <div className={`${isDesktopSidebarExpanded ? 'flex' : 'flex md:hidden'} flex-col flex-1 min-h-0 overflow-hidden`}>
+                <div className="p-2.5 border-b shrink-0 flex items-center gap-1.5">
+                  <Tabs value={sidebarTab} onValueChange={(v) => setSidebarTab(v as typeof sidebarTab)} className="flex-1 min-w-0">
+                    <TabsList className="w-full h-8 grid grid-cols-4">
+                      <TabsTrigger value="devices" className="text-[10px] gap-1 h-7 px-1">
+                        <img src="/icon/perangkat.png" alt="Perangkat" className="w-3.5 h-3.5 object-contain" />
+                        <span className="hidden sm:inline">Perangkat</span>
+                      </TabsTrigger>
+                      <TabsTrigger value="alerts" className="text-[10px] gap-1 h-7 px-1 relative">
+                        <Bell className="w-3 h-3" /><span className="hidden sm:inline">Notif</span>
+                        {unreadCount > 0 && <Badge variant="destructive" className="absolute -top-1 -right-1 h-3.5 min-w-3.5 text-[8px] px-1">{unreadCount}</Badge>}
+                      </TabsTrigger>
+                      <TabsTrigger value="geofences" className="text-[10px] gap-1 h-7 px-1">
+                        <MapPin className="w-3 h-3" /><span className="hidden sm:inline">Geofence</span>
+                      </TabsTrigger>
+                      <TabsTrigger value="markers" className="text-[10px] gap-1 h-7 px-1">
+                        <MapPinned className="w-3 h-3 text-sky-500" /><span className="hidden sm:inline">Penanda</span>
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (sidebarPinned) {
+                        setSidebarPinned(false);
+                        setSidebarHovered(false);
+                      } else {
+                        setSidebarPinned(true);
+                      }
+                    }}
+                    className={`hidden md:inline-flex items-center justify-center w-7 h-7 rounded-md border shrink-0 transition-colors cursor-pointer ${
+                      sidebarPinned
+                        ? 'bg-primary text-primary-foreground border-primary'
+                        : 'bg-muted/40 hover:bg-muted text-muted-foreground border-border/60'
+                    }`}
+                    title={sidebarPinned ? 'Lepas Pin (Aktifkan Auto-Minimize)' : 'Pin Sidebar agar Tetap Terbuka'}
+                  >
+                    {sidebarPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <div className="flex-1 overflow-hidden p-3">
+                  {sidebarTab === 'devices' && <DeviceList />}
+                  {sidebarTab === 'alerts' && <AlertsPanel />}
+                  {sidebarTab === 'geofences' && <GeofencesPanel />}
+                  {sidebarTab === 'markers' && <MarkersPanel />}
+                  {sidebarTab === 'add-device' && <AddDeviceDialog />}
+                </div>
               </div>
             </aside>
-            <div className="flex-1 flex flex-col min-w-0">
-              <div className="p-3 border-b shrink-0"><DashboardStats /></div>
-              <div className="flex-1 relative">
+            <div className="flex-1 flex flex-col min-w-0 min-h-0">
+              <div className="flex-1 relative min-h-0 overflow-hidden isolate z-0">
                 {initialLoading ? (
                   <div className="w-full h-full flex items-center justify-center bg-muted/10">
                     <div className="flex flex-col items-center gap-3">
@@ -365,17 +621,29 @@ export default function GPSTrackerPage() {
         return <ServerLogsPanel />;
       case 'account':
         return <UserManagementPanel />;
+      case 'roles':
+        return <RoleManagementPanel />;
       default: return null;
     }
   };
 
+  const visibleNavTabs = NAV_TABS.filter((tab) => {
+    if (tab.superAdminOnly) {
+      return currentUser?.role === 'super_admin';
+    }
+    if (currentUser?.role === 'user') {
+      return tab.value === 'monitor' || tab.value === 'report' || tab.value === 'route';
+    }
+    return true;
+  });
+
   return (
-    <div className="h-screen flex flex-col bg-background overflow-hidden">
+    <div className="h-[100dvh] flex flex-col bg-background overflow-hidden">
       {/* Header */}
-      <header className="sticky top-0 z-50 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
-        <div className="flex items-center justify-between px-4 h-14 gap-3">
+      <header className="sticky top-0 z-[700] border-b bg-background shrink-0">
+        <div className="flex items-center justify-between px-3 md:px-4 h-14 gap-3">
           {/* Brand Logo & Title */}
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 md:gap-3 shrink-0">
             {activeNavTab === 'monitor' && (
               <button onClick={() => setSidebarOpen(!sidebarOpen)} className="md:hidden p-1.5 rounded-md hover:bg-muted">
                 {sidebarOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -392,12 +660,9 @@ export default function GPSTrackerPage() {
             </div>
           </div>
 
-          {/* Navigation Menu (Button Mode) */}
-          <nav className="flex items-center gap-1.5 overflow-x-auto py-1 max-w-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {(currentUser?.role === 'user'
-              ? NAV_TABS.filter((tab) => tab.value === 'monitor' || tab.value === 'report' || tab.value === 'route')
-              : NAV_TABS
-            ).map((tab) => {
+          {/* Desktop Navigation Menu (Hidden on Mobile — moved to Bottom Bar) */}
+          <nav className="hidden md:flex items-center gap-1.5 overflow-x-auto py-1 max-w-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {visibleNavTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeNavTab === tab.value;
               return (
@@ -470,17 +735,65 @@ export default function GPSTrackerPage() {
         </div>
       </header>
       <main className="flex-1 flex flex-col min-h-0 overflow-hidden">{renderContent()}</main>
-      <footer className="border-t py-2 px-4 bg-background shrink-0">
-        <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-          <div className="flex items-center gap-2"><Satellite className="w-3.5 h-3.5" /><span>GPS Tracker Platform v1.0</span></div>
-          <div className="flex items-center gap-3">
-            {currentUser?.role === 'user' ? (
-              <span>{devices.length} perangkat ditugaskan ke Anda</span>
-            ) : (
-              <span>{devices.length} perangkat terdaftar</span>
-            )}
-            <span>·</span>
-            <span>{devices.filter((d) => d.status === 'online').length} sedang aktif</span>
+
+      {/* Mobile Stats Strip (above Bottom Navigation Bar on Monitor tab) */}
+      {activeNavTab === 'monitor' && (
+        <div className="md:hidden border-t bg-background px-2 py-1.5 shrink-0 z-[650]">
+          <DashboardStats />
+        </div>
+      )}
+
+      {/* Mobile Bottom Navigation Bar */}
+      <nav
+        aria-label="Navigasi Mobile"
+        className="md:hidden shrink-0 border-t bg-background z-[700] px-1.5 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] shadow-[0_-2px_10px_rgba(0,0,0,0.08)]"
+      >
+        <div
+          className={`flex items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
+            visibleNavTabs.length <= 4 ? 'justify-around' : 'justify-start'
+          }`}
+        >
+          {visibleNavTabs.map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeNavTab === tab.value;
+            return (
+              <button
+                key={tab.value}
+                onClick={() => {
+                  setActiveNavTab(tab.value);
+                  if (tab.value !== 'monitor') setSidebarOpen(false);
+                }}
+                className={`flex flex-col items-center justify-center gap-0.5 min-w-[60px] flex-1 px-2 py-1.5 rounded-xl text-[10px] font-medium transition-all cursor-pointer shrink-0 ${
+                  isActive
+                    ? 'bg-primary text-primary-foreground shadow-xs font-semibold'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                {tab.iconUrl ? (
+                  <img
+                    src={tab.iconUrl}
+                    alt={tab.label}
+                    className={`w-5 h-5 object-contain ${isActive ? 'scale-110' : 'opacity-80'}`}
+                  />
+                ) : (
+                  <Icon className={`w-4 h-4 ${isActive ? 'scale-110' : ''}`} />
+                )}
+                <span className="leading-none truncate max-w-[64px]">{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Desktop Footer with Dashboard Stats */}
+      <footer className="hidden md:block border-t px-3 py-2 bg-background shrink-0 z-[650]">
+        <div className="flex items-center gap-3">
+          <div className="flex-1 min-w-0">
+            <DashboardStats />
+          </div>
+          <div className="hidden lg:flex items-center gap-1.5 text-[10px] text-muted-foreground shrink-0 pl-2 border-l">
+            <Satellite className="w-3.5 h-3.5" />
+            <span>GPS Tracker v1.0</span>
           </div>
         </div>
       </footer>

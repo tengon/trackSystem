@@ -1,5 +1,5 @@
-import { decodeObdTelemetry, DecodedObdTelemetry } from './decoders/obd.decoder';
-export { decodeObdTelemetry, DecodedObdTelemetry };
+import { decodeObdTelemetry, type DecodedObdTelemetry } from './decoders/obd.decoder';
+export { decodeObdTelemetry, type DecodedObdTelemetry };
 
 export interface TeltonikaGpsData {
   timestamp: Date;

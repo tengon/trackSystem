@@ -38,6 +38,7 @@ export default function AddDeviceDialog() {
   const setSidebarTab = useGPSStore((s) => s.setSidebarTab);
   const setDevices = useGPSStore((s) => s.setDevices);
   const devices = useGPSStore((s) => s.devices);
+  const currentUser = useGPSStore((s) => s.currentUser);
 
   const [loading, setLoading] = useState(false);
   const [users, setUsers] = useState<UserOption[]>([]);
@@ -54,15 +55,20 @@ export default function AddDeviceDialog() {
 
   const selectedModel = getTeltonikaModel(form.model);
 
-  // Fetch users for the dropdown
+  // Fetch users for the dropdown (scoped to current user's subtree)
   useEffect(() => {
-    fetch('/api/users')
+    fetch('/api/users', {
+      headers: {
+        'x-user-id': currentUser?.id || '',
+        'x-user-role': currentUser?.role || '',
+      },
+    })
       .then((res) => res.json())
       .then((data) => {
         if (Array.isArray(data)) setUsers(data);
       })
       .catch(() => {});
-  }, []);
+  }, [currentUser?.id, currentUser?.role]);
 
   const handleModelChange = (modelId: string) => {
     const info = getTeltonikaModel(modelId);

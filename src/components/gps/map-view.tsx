@@ -2,12 +2,23 @@
 
 import { useEffect, useRef, useCallback, useState } from 'react';
 import L from 'leaflet';
+import { isMapAlive, safeFitBounds, safeFlyTo, safeSetView, safeInvalidateSize, safeRemoveMap } from '@/lib/leaflet-safe';
 import { useGPSStore } from '@/store/gps-store';
 import type { RealtimePosition } from '@/store/gps-store';
-import { ShieldAlert, Route as RouteIcon, MapPin, Plus, Eye, EyeOff, Navigation } from 'lucide-react';
+import {
+  ShieldAlert,
+  MapPin,
+  Eye,
+  EyeOff,
+  Hexagon,
+  Circle as CircleIcon,
+  Check,
+  RotateCcw,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import AddMarkerDialog from '@/components/gps/add-marker-dialog';
+import GeofenceDialog from '@/components/gps/geofence-dialog';
 
 const JAKARTA_CENTER: [number, number] = [-6.2088, 106.8456];
 const JAKARTA_ZOOM = 11;
@@ -32,7 +43,6 @@ function getDeviceIcon(type: string, status: string, color: string, name: string
     asset: '📦',
   };
   const emoji = iconMap[type] || '📍';
-  // Status colors for the device name background
   const statusBgColor =
     status === 'online' ? '#16a34a' : status === 'idle' ? '#d97706' : '#64748b';
 
@@ -47,7 +57,6 @@ function getDeviceIcon(type: string, status: string, color: string, name: string
         transform: translate(-50%, -100%);
         user-select: none;
       ">
-        <!-- 1. Device Name Badge on Top (Background reflects status) -->
         <div style="
           background: ${statusBgColor};
           color: #ffffff;
@@ -79,7 +88,6 @@ function getDeviceIcon(type: string, status: string, color: string, name: string
           <span style="overflow: hidden; text-overflow: ellipsis;">${name}</span>
         </div>
 
-        <!-- 2. Vehicle Icon Only (No white background circle) -->
         <div style="
           font-size: 26px;
           line-height: 1;
@@ -105,13 +113,20 @@ export default function MapView() {
   const markersRef = useRef<Map<string, L.Marker>>(new Map());
   const polylinesRef = useRef<Map<string, L.Polyline>>(new Map());
   const historyMarkersRef = useRef<L.Marker[]>([]);
-  const geofenceCirclesRef = useRef<Map<string, L.Circle>>(new Map());
+  const geofenceLayersRef = useRef<Map<string, L.Circle | L.Polygon>>(new Map());
+  const drawPreviewGroupRef = useRef<L.LayerGroup | null>(null);
   const initialFitDoneRef = useRef(false);
 
   const devices = useGPSStore((s) => s.devices);
   const selectedDeviceId = useGPSStore((s) => s.selectedDeviceId);
   const selectDevice = useGPSStore((s) => s.selectDevice);
   const geofences = useGPSStore((s) => s.geofences);
+  const updateGeofence = useGPSStore((s) => s.updateGeofence);
+  const deleteGeofence = useGPSStore((s) => s.deleteGeofence);
+  const focusedGeofenceId = useGPSStore((s) => s.focusedGeofenceId);
+  const setFocusedGeofenceId = useGPSStore((s) => s.setFocusedGeofenceId);
+  const geofenceDrawMode = useGPSStore((s) => s.geofenceDrawMode);
+  const setGeofenceDrawMode = useGPSStore((s) => s.setGeofenceDrawMode);
   const locationHistory = useGPSStore((s) => s.locationHistory);
   const currentUser = useGPSStore((s) => s.currentUser);
   const setActiveNavTab = useGPSStore((s) => s.setActiveNavTab);
@@ -124,12 +139,32 @@ export default function MapView() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedCoords, setSelectedCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [showMarkers, setShowMarkers] = useState(true);
+  const [showGeofences, setShowGeofences] = useState(true);
+
+  // Geofence drawing & creation dialog state
+  const [drawnPolygonPts, setDrawnPolygonPts] = useState<Array<[number, number]>>([]);
+  const [gfDialogOpen, setGfDialogOpen] = useState(false);
+  const [gfInitialShape, setGfInitialShape] = useState<'circle' | 'polygon'>('polygon');
+  const [gfInitialCenter, setGfInitialCenter] = useState<{ lat: number; lng: number } | null>(null);
+  const [gfInitialPolygon, setGfInitialPolygon] = useState<Array<[number, number]> | null>(null);
+  const [gfDefaultDeviceId, setGfDefaultDeviceId] = useState<string | null>(null);
+  const [gfDefaultFleetId, setGfDefaultFleetId] = useState<string | null>(null);
+
   const customMapMarkersRef = useRef<Map<string, L.Marker>>(new Map());
   const tempPinRef = useRef<L.Marker | null>(null);
   const isMarkingModeRef = useRef(isMarkingMode);
   isMarkingModeRef.current = isMarkingMode;
+  const geofenceDrawModeRef = useRef(geofenceDrawMode);
+  geofenceDrawModeRef.current = geofenceDrawMode;
 
-  // Open modal handler
+  // Reset temporary polygon points when draw mode changes
+  useEffect(() => {
+    if (!geofenceDrawMode?.active) {
+      setDrawnPolygonPts([]);
+    }
+  }, [geofenceDrawMode]);
+
+  // Open marker modal handler
   const handleOpenMarkerDialog = useCallback((lat: number, lng: number) => {
     setSelectedCoords({ lat, lng });
     setDialogOpen(true);
@@ -139,14 +174,15 @@ export default function MapView() {
     }
   }, []);
 
-  // Update cursor when marking mode toggles
+  // Update cursor when marking mode or geofence draw mode toggles
   useEffect(() => {
     if (!mapRef.current) return;
     const container = mapRef.current.getContainer();
     if (container) {
-      container.style.cursor = isMarkingMode ? 'crosshair' : '';
+      container.style.cursor =
+        isMarkingMode || geofenceDrawMode?.active ? 'crosshair' : '';
     }
-  }, [isMarkingMode]);
+  }, [isMarkingMode, geofenceDrawMode]);
 
   // Initialize map
   useEffect(() => {
@@ -165,16 +201,37 @@ export default function MapView() {
 
     L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-    // Click on map: if in marking mode, open dialog directly; otherwise drop temp pin with popup to save
+    const drawGroup = L.layerGroup().addTo(map);
+    drawPreviewGroupRef.current = drawGroup;
+
     map.on('click', (e: L.LeafletMouseEvent) => {
       const { lat, lng } = e.latlng;
+
+      // 1. Check if in Geofence Draw Mode
+      const gfMode = geofenceDrawModeRef.current;
+      if (gfMode?.active) {
+        if (gfMode.shape === 'circle') {
+          setGfInitialShape('circle');
+          setGfInitialCenter({ lat, lng });
+          setGfInitialPolygon(null);
+          setGfDefaultDeviceId(gfMode.defaultDeviceId || null);
+          setGfDefaultFleetId(gfMode.defaultFleetId || null);
+          setGfDialogOpen(true);
+          setGeofenceDrawMode(null);
+        } else {
+          setDrawnPolygonPts((prev) => [...prev, [lat, lng]]);
+        }
+        return;
+      }
+
+      // 2. Check if in Map Marking Mode
       if (isMarkingModeRef.current) {
         setIsMarkingMode(false);
         handleOpenMarkerDialog(lat, lng);
         return;
       }
 
-      // Drop temporary pin
+      // 3. Default click: drop temporary pin with quick actions
       if (tempPinRef.current) {
         map.removeLayer(tempPinRef.current);
       }
@@ -197,9 +254,8 @@ export default function MapView() {
       const pin = L.marker([lat, lng], { icon: tempIcon }).addTo(map);
       tempPinRef.current = pin;
 
-      // Construct popup using direct DOM elements to guarantee 100% reliable click event handling
       const container = document.createElement('div');
-      container.style.cssText = 'font-family:system-ui; min-width:185px; padding:2px;';
+      container.style.cssText = 'font-family:system-ui; min-width:195px; padding:2px;';
 
       const titleEl = document.createElement('div');
       titleEl.style.cssText = 'font-weight:700; font-size:12px; margin-bottom:2px; color:#0f172a;';
@@ -218,24 +274,38 @@ export default function MapView() {
 
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.style.cssText = 'width:100%; font-size:11px; color:#ffffff; background:#0284c7; border:none; border-radius:6px; padding:7px 10px; cursor:pointer; font-weight:700; box-shadow:0 1px 3px rgba(0,0,0,0.25); display:flex; align-items:center; justify-content:center; gap:6px; transition:background 0.15s;';
-      btn.innerHTML = '<span>💾</span><span>Tandai &amp; Simpan ke Database</span>';
-      btn.onmouseover = () => { btn.style.background = '#0369a1'; };
-      btn.onmouseout = () => { btn.style.background = '#0284c7'; };
-
-      // Prevent Leaflet map from capturing/swallowing the button click
+      btn.style.cssText =
+        'width:100%; font-size:11px; color:#ffffff; background:#0284c7; border:none; border-radius:6px; padding:6px 10px; cursor:pointer; font-weight:700; box-shadow:0 1px 3px rgba(0,0,0,0.25); display:flex; align-items:center; justify-content:center; gap:6px; margin-bottom:5px;';
+      btn.innerHTML = '<span>💾</span><span>Simpan Penanda Lokasi</span>';
       L.DomEvent.disableClickPropagation(btn);
-      L.DomEvent.disableScrollPropagation(btn);
       L.DomEvent.on(btn, 'click', (ev) => {
         L.DomEvent.stopPropagation(ev);
         handleOpenMarkerDialog(lat, lng);
       });
-
       container.appendChild(btn);
+
+      // Quick Geofence Circle button in popup
+      const gfBtn = document.createElement('button');
+      gfBtn.type = 'button';
+      gfBtn.style.cssText =
+        'width:100%; font-size:10px; color:#7c3aed; background:#f5f3ff; border:1px solid #ddd6fe; border-radius:6px; padding:5px 8px; cursor:pointer; font-weight:600; display:flex; align-items:center; justify-content:center; gap:5px;';
+      gfBtn.innerHTML = '<span>🛡️</span><span>Buat Geofence di Titik Ini</span>';
+      L.DomEvent.disableClickPropagation(gfBtn);
+      L.DomEvent.on(gfBtn, 'click', (ev) => {
+        L.DomEvent.stopPropagation(ev);
+        if (tempPinRef.current) {
+          map.removeLayer(tempPinRef.current);
+          tempPinRef.current = null;
+        }
+        setGfInitialShape('circle');
+        setGfInitialCenter({ lat, lng });
+        setGfInitialPolygon(null);
+        setGfDialogOpen(true);
+      });
+      container.appendChild(gfBtn);
 
       pin.bindPopup(container).openPopup();
 
-      // Reverse geocode address for the popup
       fetch(`/api/geocode?lat=${lat}&lng=${lng}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
@@ -258,16 +328,73 @@ export default function MapView() {
 
     mapRef.current = map;
 
-    return () => {
-      map.remove();
-      mapRef.current = null;
-    };
-  }, [handleOpenMarkerDialog]);
+    // Ensure Leaflet recalculates container size after initial mount & layout shifts (e.g. DashboardStats)
+    const t1 = setTimeout(() => safeInvalidateSize(map), 100);
+    const t2 = setTimeout(() => safeInvalidateSize(map), 350);
+    const resizeObserver = new ResizeObserver(() => {
+      safeInvalidateSize(map);
+    });
+    if (mapContainerRef.current) {
+      resizeObserver.observe(mapContainerRef.current);
+    }
 
-  // Auto-center or fitBounds on initial load to show all devices that have coordinates
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      resizeObserver.disconnect();
+      safeRemoveMap(map);
+      mapRef.current = null;
+      // Layers belonged to the removed map; reset so they are re-created on the new map
+      markersRef.current.clear();
+      polylinesRef.current.clear();
+      historyMarkersRef.current = [];
+      geofenceLayersRef.current.clear();
+      customMapMarkersRef.current.clear();
+      drawPreviewGroupRef.current = null;
+      tempPinRef.current = null;
+      initialFitDoneRef.current = false;
+    };
+  }, [handleOpenMarkerDialog, setGeofenceDrawMode]);
+
+  // Render live polygon drawing preview on main map
+  useEffect(() => {
+    const lg = drawPreviewGroupRef.current;
+    if (!lg) return;
+    lg.clearLayers();
+
+    if (!geofenceDrawMode?.active || geofenceDrawMode.shape !== 'polygon') return;
+
+    if (drawnPolygonPts.length >= 3) {
+      L.polygon(drawnPolygonPts, {
+        color: '#8b5cf6',
+        fillColor: '#8b5cf6',
+        fillOpacity: 0.25,
+        weight: 2.5,
+      }).addTo(lg);
+    } else if (drawnPolygonPts.length === 2) {
+      L.polyline(drawnPolygonPts, {
+        color: '#8b5cf6',
+        weight: 2.5,
+        dashArray: '5, 5',
+      }).addTo(lg);
+    }
+
+    drawnPolygonPts.forEach((pt, idx) => {
+      const vIcon = L.divIcon({
+        className: 'main-map-polygon-vertex',
+        html: `<div style="width:22px;height:22px;border-radius:50%;background:#8b5cf6;color:#fff;font-size:10px;font-weight:700;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.4);transform:translate(-50%,-50%);">${
+          idx + 1
+        }</div>`,
+        iconSize: [0, 0],
+      });
+      L.marker(pt, { icon: vIcon }).addTo(lg);
+    });
+  }, [drawnPolygonPts, geofenceDrawMode]);
+
+  // Auto-center or fitBounds on initial load
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || initialFitDoneRef.current) return;
+    if (!isMapAlive(map) || initialFitDoneRef.current) return;
 
     const devicesWithCoords = devices.filter(
       (d) => d.lastLatitude !== null && d.lastLongitude !== null
@@ -275,15 +402,17 @@ export default function MapView() {
 
     if (devicesWithCoords.length > 0) {
       if (devicesWithCoords.length === 1) {
-        map.setView(
+        safeSetView(
+          map,
           [devicesWithCoords[0].lastLatitude!, devicesWithCoords[0].lastLongitude!],
-          13
+          13,
+          { animate: false }
         );
       } else {
         const bounds = L.latLngBounds(
           devicesWithCoords.map((d) => [d.lastLatitude!, d.lastLongitude!])
         );
-        map.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
+        safeFitBounds(map, bounds, { padding: [50, 50], maxZoom: 15, animate: false });
       }
       initialFitDoneRef.current = true;
     }
@@ -292,7 +421,7 @@ export default function MapView() {
   // Update markers when devices change
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
 
     const currentMarkerIds = new Set<string>();
 
@@ -304,12 +433,26 @@ export default function MapView() {
       const icon = getDeviceIcon(device.type, device.status, device.iconColor, device.name);
       const position: L.LatLngExpression = [device.lastLatitude, device.lastLongitude];
 
+      const lastUpdateStr = device.updatedAt
+        ? new Date(device.updatedAt).toLocaleString('id-ID', {
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          })
+        : '-';
+
       const popupContent = `
-        <div style="min-width: 160px; font-family: system-ui;">
+        <div style="min-width: 185px; font-family: system-ui;">
           <div style="font-weight: 600; font-size: 14px; margin-bottom: 4px;">${device.name}</div>
           <div style="font-size: 12px; color: #666;">Kecepatan: ${Math.round(device.lastSpeed)} km/h</div>
           <div style="font-size: 12px; color: #666;">Baterai: ${device.batteryLevel}%</div>
           <div style="font-size: 12px; color: #666;">Status: ${device.status}</div>
+          <div style="font-size: 11px; color: #888; margin-top: 4px; padding-top: 4px; border-top: 1px solid #e5e7eb;">
+            Last Update: <span style="color: #334155; font-weight: 500;">${lastUpdateStr}</span>
+          </div>
         </div>
       `;
 
@@ -326,7 +469,6 @@ export default function MapView() {
       }
     });
 
-    // Remove markers for devices no longer in the list
     markersRef.current.forEach((marker, id) => {
       if (!currentMarkerIds.has(id)) {
         map.removeLayer(marker);
@@ -338,20 +480,19 @@ export default function MapView() {
   // Handle selected device - fly to it
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !selectedDeviceId) return;
+    if (!isMapAlive(map) || !selectedDeviceId) return;
 
     const device = devices.find((d) => d.id === selectedDeviceId);
     if (device && device.lastLatitude !== null && device.lastLongitude !== null) {
-      map.flyTo([device.lastLatitude, device.lastLongitude], 14, { duration: 1 });
+      safeFlyTo(map, [device.lastLatitude, device.lastLongitude], 14, { duration: 1 });
     }
   }, [selectedDeviceId, devices]);
 
   // Draw location history trail for selected device
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
 
-    // Clear existing polylines and markers
     polylinesRef.current.forEach((polyline) => map.removeLayer(polyline));
     polylinesRef.current.clear();
     historyMarkersRef.current.forEach((marker) => map.removeLayer(marker));
@@ -363,12 +504,12 @@ export default function MapView() {
       (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
     );
 
-    const latlngs: [number, number][] = sortedHistory.map(
-      (loc) => [loc.latitude, loc.longitude]
-    );
+    const latlngs: [number, number][] = sortedHistory.map((loc) => [
+      loc.latitude,
+      loc.longitude,
+    ]);
 
     if (latlngs.length > 1) {
-      // 1. Ambient glow line underneath
       const glowPolyline = L.polyline(latlngs, {
         color: '#60a5fa',
         weight: 8,
@@ -377,7 +518,6 @@ export default function MapView() {
         lineJoin: 'round',
       }).addTo(map);
 
-      // 2. Core vivid blue polyline
       const polyline = L.polyline(latlngs, {
         color: '#2563eb',
         weight: 4,
@@ -389,7 +529,6 @@ export default function MapView() {
       polylinesRef.current.set(selectedDeviceId + '-glow', glowPolyline);
       polylinesRef.current.set(selectedDeviceId, polyline);
 
-      // 3. Start Marker (Green Flag)
       const startPt = sortedHistory[0];
       const startIcon = L.divIcon({
         className: 'main-map-start-flag',
@@ -406,10 +545,11 @@ export default function MapView() {
       });
       const startMarker = L.marker([startPt.latitude, startPt.longitude], { icon: startIcon })
         .addTo(map)
-        .bindPopup(`<b>Titik Awal Rute</b><br/>Waktu: ${new Date(startPt.timestamp).toLocaleTimeString('id-ID')}`);
+        .bindPopup(
+          `<b>Titik Awal Rute</b><br/>Waktu: ${new Date(startPt.timestamp).toLocaleTimeString('id-ID')}`
+        );
       historyMarkersRef.current.push(startMarker);
 
-      // 4. Finish Marker (Red Flag)
       const endPt = sortedHistory[sortedHistory.length - 1];
       const endIcon = L.divIcon({
         className: 'main-map-end-flag',
@@ -426,58 +566,175 @@ export default function MapView() {
       });
       const endMarker = L.marker([endPt.latitude, endPt.longitude], { icon: endIcon })
         .addTo(map)
-        .bindPopup(`<b>Posisi Terkini Rute</b><br/>Waktu: ${new Date(endPt.timestamp).toLocaleTimeString('id-ID')}`);
+        .bindPopup(
+          `<b>Posisi Terkini Rute</b><br/>Waktu: ${new Date(endPt.timestamp).toLocaleTimeString('id-ID')}`
+        );
       historyMarkersRef.current.push(endMarker);
 
-      // Fit bounds to trail
-      map.fitBounds(polyline.getBounds(), { padding: [60, 60], maxZoom: 16 });
+      safeFitBounds(map, polyline.getBounds(), { padding: [60, 60], maxZoom: 16 });
     }
   }, [selectedDeviceId, locationHistory]);
 
-  // Draw geofences
+  // Draw geofences (Both Poligon and Lingkaran!)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
 
-    geofenceCirclesRef.current.forEach((circle) => map.removeLayer(circle));
-    geofenceCirclesRef.current.clear();
+    geofenceLayersRef.current.forEach((layer) => map.removeLayer(layer));
+    geofenceLayersRef.current.clear();
+
+    if (!showGeofences) return;
 
     geofences.forEach((geofence) => {
-      const circle = L.circle([geofence.latitude, geofence.longitude], {
-        radius: geofence.radius,
-        color: geofence.active ? '#ef4444' : '#9ca3af',
-        fillColor: geofence.active ? '#ef4444' : '#9ca3af',
-        fillOpacity: geofence.active ? 0.1 : 0.05,
-        weight: 2,
-        dashArray: geofence.active ? undefined : '5, 5',
-      }).addTo(map);
+      const isPolygon =
+        geofence.shape === 'polygon' &&
+        Array.isArray(geofence.coordinates) &&
+        geofence.coordinates.length >= 3;
 
-      circle.bindPopup(
-        `<div style="font-family: system-ui;"><strong>${geofence.name}</strong><br/>Radius: ${geofence.radius}m<br/>Tipe: ${geofence.type}</div>`
-      );
+      const baseColor = geofence.color || (isPolygon ? '#8b5cf6' : '#ef4444');
+      const strokeColor = geofence.active ? baseColor : '#9ca3af';
 
-      geofenceCirclesRef.current.set(geofence.id, circle);
+      let layer: L.Circle | L.Polygon;
+
+      if (isPolygon && geofence.coordinates) {
+        layer = L.polygon(geofence.coordinates, {
+          color: strokeColor,
+          fillColor: strokeColor,
+          fillOpacity: geofence.active ? 0.18 : 0.05,
+          weight: 2.5,
+          dashArray: geofence.active ? undefined : '6, 6',
+        }).addTo(map);
+      } else {
+        layer = L.circle([geofence.latitude, geofence.longitude], {
+          radius: geofence.radius,
+          color: strokeColor,
+          fillColor: strokeColor,
+          fillOpacity: geofence.active ? 0.14 : 0.05,
+          weight: 2.5,
+          dashArray: geofence.active ? undefined : '6, 6',
+        }).addTo(map);
+      }
+
+      // Build interactive popup for Geofence
+      const popupEl = document.createElement('div');
+      popupEl.style.cssText = 'font-family:system-ui; min-width:190px; padding:2px;';
+
+      const badgeLabel = isPolygon
+        ? `Poligon (${geofence.coordinates?.length || 0} titik)`
+        : `Lingkaran (${geofence.radius}m)`;
+
+      popupEl.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
+          <strong style="font-size:13px;color:#0f172a;">${geofence.name}</strong>
+          <span style="font-size:10px;padding:1px 6px;border-radius:10px;font-weight:700;background:${
+            geofence.active ? '#dcfce7' : '#f1f5f9'
+          };color:${geofence.active ? '#15803d' : '#64748b'};">
+            ${geofence.active ? 'Aktif' : 'Nonaktif'}
+          </span>
+        </div>
+        <div style="font-size:11px;color:#475569;margin-bottom:2px;">Bentuk: <b>${badgeLabel}</b></div>
+        <div style="font-size:11px;color:#475569;margin-bottom:2px;">Pemicu: <b>${geofence.type}</b></div>
+        ${
+          geofence.device
+            ? `<div style="font-size:11px;color:#059669;margin-bottom:2px;">🚗 Perangkat: <b>${geofence.device.name}</b></div>`
+            : ''
+        }
+        ${
+          geofence.fleet
+            ? `<div style="font-size:11px;color:#2563eb;margin-bottom:4px;">🏢 Armada: <b>${geofence.fleet.name}</b></div>`
+            : ''
+        }
+      `;
+
+      const actionRow = document.createElement('div');
+      actionRow.style.cssText =
+        'display:flex;gap:6px;margin-top:6px;padding-top:6px;border-top:1px solid #e2e8f0;';
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.style.cssText = `flex:1;font-size:10px;padding:4px 8px;border-radius:5px;border:1px solid #cbd5e1;background:#f8fafc;cursor:pointer;font-weight:600;color:#334155;`;
+      toggleBtn.textContent = geofence.active ? 'Nonaktifkan' : 'Aktifkan';
+      L.DomEvent.disableClickPropagation(toggleBtn);
+      L.DomEvent.on(toggleBtn, 'click', async (ev) => {
+        L.DomEvent.stopPropagation(ev);
+        try {
+          const res = await fetch(`/api/geofences/${geofence.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ active: !geofence.active }),
+          });
+          if (res.ok) {
+            const updated = await res.json();
+            updateGeofence(updated);
+            toast.success(
+              `Geofence "${geofence.name}" ${!geofence.active ? 'diaktifkan' : 'dinonaktifkan'}`
+            );
+          }
+        } catch {
+          toast.error('Gagal mengubah status geofence');
+        }
+      });
+      actionRow.appendChild(toggleBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.style.cssText =
+        'font-size:10px;padding:4px 8px;border-radius:5px;border:1px solid #fecaca;background:#fef2f2;color:#dc2626;cursor:pointer;font-weight:600;';
+      delBtn.textContent = 'Hapus';
+      L.DomEvent.disableClickPropagation(delBtn);
+      L.DomEvent.on(delBtn, 'click', async (ev) => {
+        L.DomEvent.stopPropagation(ev);
+        if (!confirm(`Hapus geofence "${geofence.name}"?`)) return;
+        try {
+          const res = await fetch(`/api/geofences/${geofence.id}`, { method: 'DELETE' });
+          if (res.ok) {
+            deleteGeofence(geofence.id);
+            toast.success(`Geofence "${geofence.name}" dihapus`);
+          }
+        } catch {
+          toast.error('Gagal menghapus geofence');
+        }
+      });
+      actionRow.appendChild(delBtn);
+
+      popupEl.appendChild(actionRow);
+      layer.bindPopup(popupEl);
+
+      geofenceLayersRef.current.set(geofence.id, layer);
     });
-  }, [geofences]);
+  }, [geofences, showGeofences, updateGeofence, deleteGeofence]);
 
-  // Public method to update positions from real-time updates
-  useGPSStore.subscribe((state, prev) => {
-    // Listen for device changes (positions update via the store)
-  });
+  // Focus/flyTo when focusedGeofenceId changes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!isMapAlive(map) || !focusedGeofenceId) return;
+
+    const layer = geofenceLayersRef.current.get(focusedGeofenceId);
+    if (layer) {
+      const bounds = layer.getBounds();
+      safeFitBounds(map, bounds, { padding: [60, 60], maxZoom: 15 });
+      layer.openPopup();
+    } else {
+      const g = geofences.find((item) => item.id === focusedGeofenceId);
+      if (g) {
+        safeFlyTo(map, [g.latitude, g.longitude], 14, { duration: 0.8 });
+      }
+    }
+    setFocusedGeofenceId(null);
+  }, [focusedGeofenceId, geofences, setFocusedGeofenceId]);
 
   const handleRealtimeUpdate = useCallback((updates: RealtimePosition[]) => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
 
     updates.forEach((update) => {
       const marker = markersRef.current.get(update.deviceId);
-      if (marker) {
+      if (marker && (marker as unknown as { _map?: L.Map | null })._map === map) {
         marker.setLatLng([update.latitude, update.longitude]);
       }
     });
   }, []);
 
-  // Expose handleRealtimeUpdate via a ref or global
   useEffect(() => {
     (window as unknown as Record<string, unknown>).__mapRealtimeHandler = handleRealtimeUpdate;
     return () => {
@@ -485,12 +742,10 @@ export default function MapView() {
     };
   }, [handleRealtimeUpdate]);
 
-
-
   // Render Saved Database Markers on the Map
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
 
     customMapMarkersRef.current.forEach((marker) => map.removeLayer(marker));
     customMapMarkersRef.current.clear();
@@ -527,22 +782,26 @@ export default function MapView() {
 
       if (m.description) {
         const desc = document.createElement('p');
-        desc.style.cssText = 'font-size:11px; color:#475569; margin:2px 0 6px 0; line-height:1.3;';
+        desc.style.cssText =
+          'font-size:11px; color:#475569; margin:2px 0 6px 0; line-height:1.3;';
         desc.textContent = m.description;
         popupContainer.appendChild(desc);
       }
 
       const coordEl = document.createElement('div');
-      coordEl.style.cssText = 'font-size:10px; color:#94a3b8; font-family:monospace; margin-bottom:8px;';
+      coordEl.style.cssText =
+        'font-size:10px; color:#94a3b8; font-family:monospace; margin-bottom:8px;';
       coordEl.textContent = `${m.latitude.toFixed(5)}, ${m.longitude.toFixed(5)}`;
       popupContainer.appendChild(coordEl);
 
       const btnRow = document.createElement('div');
-      btnRow.style.cssText = 'display:flex; justify-content:space-between; gap:6px; border-top:1px solid #e2e8f0; padding-top:6px;';
+      btnRow.style.cssText =
+        'display:flex; justify-content:space-between; gap:6px; border-top:1px solid #e2e8f0; padding-top:6px;';
 
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
-      delBtn.style.cssText = 'font-size:11px; color:#ef4444; background:#fef2f2; border:1px solid #fecaca; border-radius:4px; padding:4px 8px; cursor:pointer; font-weight:600;';
+      delBtn.style.cssText =
+        'font-size:11px; color:#ef4444; background:#fef2f2; border:1px solid #fecaca; border-radius:4px; padding:4px 8px; cursor:pointer; font-weight:600;';
       delBtn.innerHTML = '🗑️ Hapus';
       L.DomEvent.disableClickPropagation(delBtn);
       L.DomEvent.disableScrollPropagation(delBtn);
@@ -563,7 +822,8 @@ export default function MapView() {
 
       const routeBtn = document.createElement('button');
       routeBtn.type = 'button';
-      routeBtn.style.cssText = 'font-size:11px; color:#0284c7; background:#f0f9ff; border:1px solid #bae6fd; border-radius:4px; padding:4px 8px; cursor:pointer; font-weight:600;';
+      routeBtn.style.cssText =
+        'font-size:11px; color:#0284c7; background:#f0f9ff; border:1px solid #bae6fd; border-radius:4px; padding:4px 8px; cursor:pointer; font-weight:600;';
       routeBtn.innerHTML = '🧭 Buat Rute';
       L.DomEvent.disableClickPropagation(routeBtn);
       L.DomEvent.disableScrollPropagation(routeBtn);
@@ -576,7 +836,6 @@ export default function MapView() {
       btnRow.appendChild(routeBtn);
 
       popupContainer.appendChild(btnRow);
-
       marker.bindPopup(popupContainer);
 
       customMapMarkersRef.current.set(m.id, marker);
@@ -586,21 +845,93 @@ export default function MapView() {
   const isRegularUser = currentUser?.role === 'user';
 
   return (
-    <div className="relative w-full h-full">
+    <div className="relative w-full h-full isolate z-0 overflow-hidden">
       <div ref={mapContainerRef} className="w-full h-full" />
+
       {/* Map overlay info */}
       <div className="absolute top-3 left-3 z-[400] bg-background/90 backdrop-blur-sm rounded-lg px-3 py-2 shadow-md border">
         <p className="text-xs text-muted-foreground font-medium">
-          🗺️ Monitoring Realtime — {devices.filter((d) => d.lastLatitude !== null).length} Perangkat di Peta
+          🗺️ Monitoring Realtime — {devices.filter((d) => d.lastLatitude !== null).length}{' '}
+          Perangkat · {geofences.filter((g) => g.active).length} Geofence Aktif
         </p>
       </div>
 
-      {/* Floating Toolbar: Mark Map & Layer Toggle */}
-      <div className="absolute top-3 right-3 z-[400] flex items-center gap-2">
+      {/* Floating Toolbar: Bottom on mobile, Top-Right on desktop */}
+      <div className="absolute bottom-3 left-2 right-14 md:bottom-auto md:left-auto md:top-3 md:right-3 z-[400] flex items-center gap-1.5 overflow-x-auto md:flex-wrap justify-start md:justify-end bg-background/90 md:bg-transparent backdrop-blur-md md:backdrop-blur-none p-1.5 md:p-0 rounded-xl md:rounded-none border md:border-0 shadow-lg md:shadow-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>button]:shrink-0">
+        <Button
+          size="sm"
+          variant={
+            geofenceDrawMode?.active && geofenceDrawMode.shape === 'polygon'
+              ? 'default'
+              : 'outline'
+          }
+          onClick={() => {
+            if (geofenceDrawMode?.active && geofenceDrawMode.shape === 'polygon') {
+              setGeofenceDrawMode(null);
+            } else {
+              setIsMarkingMode(false);
+              setGeofenceDrawMode({ active: true, shape: 'polygon' });
+              toast.info('Klik minimal 3 titik di peta untuk menggambar Geofence Poligon');
+            }
+          }}
+          className={`h-8 text-xs font-semibold gap-1.5 shadow-md backdrop-blur-sm ${
+            geofenceDrawMode?.active && geofenceDrawMode.shape === 'polygon'
+              ? 'bg-violet-600 hover:bg-violet-700 text-white'
+              : 'bg-background/90 text-foreground hover:bg-background'
+          }`}
+        >
+          <Hexagon className="w-3.5 h-3.5 text-violet-500" />
+          <span>Poligon</span>
+        </Button>
+
+        <Button
+          size="sm"
+          variant={
+            geofenceDrawMode?.active && geofenceDrawMode.shape === 'circle'
+              ? 'default'
+              : 'outline'
+          }
+          onClick={() => {
+            if (geofenceDrawMode?.active && geofenceDrawMode.shape === 'circle') {
+              setGeofenceDrawMode(null);
+            } else {
+              setIsMarkingMode(false);
+              setGeofenceDrawMode({ active: true, shape: 'circle' });
+              toast.info('Klik titik pusat di peta untuk membuat Geofence Lingkaran');
+            }
+          }}
+          className={`h-8 text-xs font-semibold gap-1.5 shadow-md backdrop-blur-sm ${
+            geofenceDrawMode?.active && geofenceDrawMode.shape === 'circle'
+              ? 'bg-rose-600 hover:bg-rose-700 text-white'
+              : 'bg-background/90 text-foreground hover:bg-background'
+          }`}
+        >
+          <CircleIcon className="w-3.5 h-3.5 text-rose-500" />
+          <span>Lingkaran</span>
+        </Button>
+
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setShowGeofences(!showGeofences)}
+          className={`h-8 text-xs gap-1.5 shadow-md bg-background/90 backdrop-blur-sm ${
+            !showGeofences ? 'text-muted-foreground opacity-60' : 'text-foreground'
+          }`}
+          title={showGeofences ? 'Sembunyikan Zona Geofence' : 'Tampilkan Zona Geofence'}
+        >
+          {showGeofences ? (
+            <Eye className="w-3.5 h-3.5 text-violet-500" />
+          ) : (
+            <EyeOff className="w-3.5 h-3.5" />
+          )}
+          <span className="hidden sm:inline">Geofence ({geofences.length})</span>
+        </Button>
+
         <Button
           size="sm"
           variant={isMarkingMode ? 'default' : 'outline'}
           onClick={() => {
+            setGeofenceDrawMode(null);
             setIsMarkingMode(!isMarkingMode);
             if (!isMarkingMode) {
               toast.info('Mode Penanda Aktif: Klik pada titik peta mana saja');
@@ -613,7 +944,9 @@ export default function MapView() {
           }`}
         >
           <MapPin className="w-3.5 h-3.5 text-emerald-500" />
-          {isMarkingMode ? 'Batalkan Tandai' : 'Tandai Peta'}
+          <span className="hidden sm:inline">
+            {isMarkingMode ? 'Batalkan Tandai' : 'Tandai Peta'}
+          </span>
         </Button>
 
         <Button
@@ -625,10 +958,69 @@ export default function MapView() {
           }`}
           title={showMarkers ? 'Sembunyikan Penanda' : 'Tampilkan Penanda'}
         >
-          {showMarkers ? <Eye className="w-3.5 h-3.5 text-sky-500" /> : <EyeOff className="w-3.5 h-3.5" />}
-          <span>Penanda ({markers.length})</span>
+          {showMarkers ? (
+            <Eye className="w-3.5 h-3.5 text-sky-500" />
+          ) : (
+            <EyeOff className="w-3.5 h-3.5" />
+          )}
+          <span className="hidden sm:inline">Penanda ({markers.length})</span>
         </Button>
       </div>
+
+      {/* Geofence Polygon / Circle Drawing Banner */}
+      {geofenceDrawMode?.active && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-[400] bg-violet-700 text-white text-xs font-semibold px-4 py-2 rounded-full shadow-xl flex items-center gap-2.5 flex-wrap justify-center">
+          {geofenceDrawMode.shape === 'polygon' ? (
+            <>
+              <Hexagon className="w-4 h-4 shrink-0" />
+              <span>
+                Gambar Poligon: {drawnPolygonPts.length} titik dipilih (min. 3 titik)
+              </span>
+              {drawnPolygonPts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setDrawnPolygonPts((prev) => prev.slice(0, -1))}
+                  className="bg-violet-800 hover:bg-violet-900 rounded-full px-2.5 py-0.5 text-[10px] flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" /> Undo
+                </button>
+              )}
+              {drawnPolygonPts.length >= 3 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pts = [...drawnPolygonPts];
+                    const defDev = geofenceDrawMode.defaultDeviceId || null;
+                    const defFleet = geofenceDrawMode.defaultFleetId || null;
+                    setGfInitialShape('polygon');
+                    setGfInitialPolygon(pts);
+                    setGfInitialCenter({ lat: pts[0][0], lng: pts[0][1] });
+                    setGfDefaultDeviceId(defDev);
+                    setGfDefaultFleetId(defFleet);
+                    setGfDialogOpen(true);
+                    setGeofenceDrawMode(null);
+                  }}
+                  className="bg-emerald-500 hover:bg-emerald-600 text-white rounded-full px-3 py-0.5 text-[11px] font-bold flex items-center gap-1 shadow-sm cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" /> Selesai & Simpan
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <CircleIcon className="w-4 h-4 shrink-0" />
+              <span>Klik pada titik peta untuk menentukan pusat Geofence Lingkaran</span>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => setGeofenceDrawMode(null)}
+            className="bg-violet-900/80 hover:bg-violet-950 rounded-full px-2 py-0.5 text-[10px] cursor-pointer"
+          >
+            ✕ Batal
+          </button>
+        </div>
+      )}
 
       {/* Marking mode guidance banner */}
       {isMarkingMode && (
@@ -651,6 +1043,17 @@ export default function MapView() {
         initialCoords={selectedCoords}
       />
 
+      {/* Create / Edit Geofence Dialog */}
+      <GeofenceDialog
+        open={gfDialogOpen}
+        onOpenChange={setGfDialogOpen}
+        initialShape={gfInitialShape}
+        initialCenter={gfInitialCenter}
+        initialPolygonCoords={gfInitialPolygon}
+        defaultDeviceId={gfDefaultDeviceId}
+        defaultFleetId={gfDefaultFleetId}
+      />
+
       {/* Notice for regular users with no assigned devices */}
       {isRegularUser && devices.length === 0 && (
         <div className="absolute inset-0 z-[1000] flex items-center justify-center p-4 bg-background/40 backdrop-blur-[2px] pointer-events-none">
@@ -661,7 +1064,9 @@ export default function MapView() {
             <div>
               <h3 className="font-semibold text-sm">Tidak Ada Perangkat Aktif</h3>
               <p className="text-xs text-muted-foreground mt-1.5 leading-relaxed">
-                Secara default semua perangkat GPS adalah milik <strong>Superuser / Admin</strong>. Peta pelacakan akan menampilkan kendaraan setelah administrator menugaskan perangkat ke akun Anda.
+                Secara default semua perangkat GPS adalah milik{' '}
+                <strong>Superuser / Admin</strong>. Peta pelacakan akan menampilkan kendaraan
+                setelah administrator menugaskan perangkat ke akun Anda.
               </p>
             </div>
             <div className="text-[11px] text-muted-foreground/80 bg-muted/40 rounded-lg py-2 px-3 border border-dashed">

@@ -13,24 +13,30 @@ import {
   Package,
   Dog,
   Circle,
+  Hexagon,
   Wifi,
   WifiOff,
   Clock,
   Cpu,
   Radio,
   ShieldCheck,
+  Check,
+  Eye,
 } from 'lucide-react';
 import {
   TELTONIKA_DEVICE_MODELS,
   getTeltonikaModel,
   getTeltonikaModelsGrouped,
 } from '@/lib/teltonika-models';
+import { useGPSStore, type Geofence } from '@/store/gps-store';
+import GeofenceDialog from '@/components/gps/geofence-dialog';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { Switch } from '@/components/ui/switch';
 import {
   Table,
   TableHeader,
@@ -81,10 +87,13 @@ interface Device {
   lastSpeed: number;
   batteryLevel: number;
   userId: string | null;
+  fleetId?: string | null;
   createdAt: string;
   updatedAt: string;
   user?: { id: string; name: string; email: string; role: string };
-  _count?: { alerts: number };
+  fleet?: { id: string; name: string; color: string } | null;
+  geofences?: Geofence[];
+  _count?: { alerts: number; geofences?: number };
 }
 
 interface UserOption {
@@ -103,6 +112,7 @@ interface DeviceFormData {
   imei: string;
   notes: string;
   userId: string;
+  geofenceIds: string[];
 }
 
 const NO_USER = '__none__';
@@ -116,6 +126,7 @@ const emptyForm: DeviceFormData = {
   imei: '',
   notes: '',
   userId: NO_USER,
+  geofenceIds: [],
 };
 
 // ── Constants ───────────────────────────────────────────────────────
@@ -152,54 +163,100 @@ const statusConfig: Record<string, { label: string; className: string; icon: Rea
 };
 
 const colorPresets = [
-  '#22c55e', '#3b82f6', '#ef4444', '#f59e0b', '#8b5cf6',
-  '#ec4899', '#06b6d4', '#f97316', '#6366f1', '#14b8a6',
+  '#22c55e',
+  '#3b82f6',
+  '#ef4444',
+  '#f59e0b',
+  '#8b5cf6',
+  '#ec4899',
+  '#06b6d4',
+  '#f97316',
+  '#6366f1',
+  '#14b8a6',
 ];
 
 // ── Component ───────────────────────────────────────────────────────
 export default function DeviceManagementPanel() {
+  const {
+    geofences: storeGeofences,
+    setGeofences: setStoreGeofences,
+    updateGeofence: updateStoreGeofence,
+    setActiveNavTab,
+    setFocusedGeofenceId,
+    currentUser,
+  } = useGPSStore();
+
   const [devices, setDevices] = useState<Device[]>([]);
+  const [allGeofences, setAllGeofences] = useState<Geofence[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [users, setUsers] = useState<UserOption[]>([]);
 
-  // Dialog state
+  // Create / Edit Device Dialog state
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingDevice, setEditingDevice] = useState<Device | null>(null);
   const [form, setForm] = useState<DeviceFormData>(emptyForm);
   const [submitting, setSubmitting] = useState(false);
 
+  // Dedicated Polygon / Geofence Activation Dialog for a specific Device
+  const [polygonDevice, setPolygonDevice] = useState<Device | null>(null);
+  const [gfDialogOpen, setGfDialogOpen] = useState(false);
+  const [gfInitialShape, setGfInitialShape] = useState<'polygon' | 'circle'>('polygon');
+  const [gfTargetDeviceId, setGfTargetDeviceId] = useState<string | null>(null);
+
   // Delete confirmation
   const [deleteTarget, setDeleteTarget] = useState<Device | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // ── Fetch users ──────────────────────────────────────────────────
+  // ── Fetch users (scoped to current user's subtree) ───────────────
   useEffect(() => {
-    fetch('/api/users')
+    fetch('/api/users', {
+      headers: {
+        'x-user-id': currentUser?.id || '',
+        'x-user-role': currentUser?.role || '',
+      },
+    })
       .then((res) => res.json())
-      .then((data) => { if (Array.isArray(data)) setUsers(data); })
+      .then((data) => {
+        if (Array.isArray(data)) setUsers(data);
+      })
       .catch(() => {});
-  }, []);
+  }, [currentUser?.id, currentUser?.role]);
 
-  // ── Fetch devices ────────────────────────────────────────────────
-  const fetchDevices = useCallback(async () => {
+  // ── Fetch devices & geofences ────────────────────────────────────
+  const fetchDevicesAndGeofences = useCallback(async () => {
     try {
       setLoading(true);
       const params = search ? `?search=${encodeURIComponent(search)}` : '';
-      const res = await fetch(`/api/devices${params}`);
-      if (!res.ok) throw new Error('Gagal memuat perangkat');
-      const data = await res.json();
-      setDevices(data);
+      const [devRes, gfRes] = await Promise.all([
+        fetch(`/api/devices${params}`),
+        fetch('/api/geofences'),
+      ]);
+      if (!devRes.ok) throw new Error('Gagal memuat perangkat');
+      const [devData, gfData] = await Promise.all([devRes.json(), gfRes.json()]);
+      if (Array.isArray(devData)) setDevices(devData);
+      if (Array.isArray(gfData)) {
+        setAllGeofences(gfData);
+        setStoreGeofences(gfData);
+      }
     } catch {
       toast.error('Gagal memuat daftar perangkat');
     } finally {
       setLoading(false);
     }
-  }, [search]);
+  }, [search, setStoreGeofences]);
 
   useEffect(() => {
-    fetchDevices();
-  }, [fetchDevices]);
+    fetchDevicesAndGeofences();
+  }, [fetchDevicesAndGeofences]);
+
+  // Keep local polygonDevice synced with latest devices data
+  useEffect(() => {
+    if (polygonDevice) {
+      const updated = devices.find((d) => d.id === polygonDevice.id);
+      if (updated) setPolygonDevice(updated);
+    }
+  }, [devices, polygonDevice]);
 
   // ── Client-side filter ───────────────────────────────────────────
   const filteredDevices = devices.filter((d) => {
@@ -211,6 +268,57 @@ export default function DeviceManagementPanel() {
       (d.phoneNumber && d.phoneNumber.toLowerCase().includes(q))
     );
   });
+
+  // ── Toggle geofence active status directly ───────────────────────
+  const handleToggleGeofenceActive = async (gf: Geofence, active: boolean) => {
+    try {
+      const res = await fetch(`/api/geofences/${gf.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active }),
+      });
+      if (!res.ok) throw new Error('Gagal mengubah status geofence');
+      const updated = await res.json();
+      updateStoreGeofence(updated);
+      toast.success(
+        `${gf.shape === 'polygon' ? 'Poligon' : 'Lingkaran'} "${gf.name}" ${
+          active ? 'diaktifkan' : 'dinonaktifkan'
+        }`
+      );
+      fetchDevicesAndGeofences();
+    } catch {
+      toast.error('Gagal mengubah status aktifasi geofence');
+    }
+  };
+
+  // ── Assign / Unassign existing geofence to a device ──────────────
+  const handleAssignGeofenceToDevice = async (
+    gf: Geofence,
+    targetDeviceId: string | null,
+    activate = true
+  ) => {
+    try {
+      const res = await fetch(`/api/geofences/${gf.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: targetDeviceId,
+          ...(activate ? { active: true } : {}),
+        }),
+      });
+      if (!res.ok) throw new Error('Gagal menghubungkan geofence');
+      const updated = await res.json();
+      updateStoreGeofence(updated);
+      toast.success(
+        targetDeviceId
+          ? `Zona "${gf.name}" diaktifkan pada perangkat`
+          : `Zona "${gf.name}" dilepaskan dari perangkat`
+      );
+      fetchDevicesAndGeofences();
+    } catch {
+      toast.error('Gagal memperbarui penugasan geofence');
+    }
+  };
 
   // ── Open create dialog ───────────────────────────────────────────
   const openCreate = () => {
@@ -231,8 +339,18 @@ export default function DeviceManagementPanel() {
       imei: device.imei || '',
       notes: device.notes || '',
       userId: device.userId || NO_USER,
+      geofenceIds: device.geofences?.map((g) => g.id) || [],
     });
     setDialogOpen(true);
+  };
+
+  const toggleFormGeofence = (gfId: string) => {
+    setForm((prev) => ({
+      ...prev,
+      geofenceIds: prev.geofenceIds.includes(gfId)
+        ? prev.geofenceIds.filter((id) => id !== gfId)
+        : [...prev.geofenceIds, gfId],
+    }));
   };
 
   // ── Submit (create or update) ────────────────────────────────────
@@ -249,18 +367,26 @@ export default function DeviceManagementPanel() {
         const res = await fetch(`/api/devices/${editingDevice.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...form, userId: form.userId === NO_USER ? null : form.userId }),
+          body: JSON.stringify({
+            ...form,
+            userId: form.userId === NO_USER ? null : form.userId,
+            geofenceIds: form.geofenceIds,
+          }),
         });
         if (!res.ok) {
           const data = await res.json();
           throw new Error(data.error || 'Gagal mengupdate perangkat');
         }
-        toast.success('Perangkat berhasil diperbarui');
+        toast.success('Perangkat & aktifasi geofence berhasil diperbarui');
       } else {
         const res = await fetch('/api/devices', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...form, userId: form.userId === NO_USER ? null : form.userId }),
+          body: JSON.stringify({
+            ...form,
+            userId: form.userId === NO_USER ? null : form.userId,
+            geofenceIds: form.geofenceIds,
+          }),
         });
         if (!res.ok) {
           const data = await res.json();
@@ -270,7 +396,7 @@ export default function DeviceManagementPanel() {
       }
 
       setDialogOpen(false);
-      fetchDevices();
+      fetchDevicesAndGeofences();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Terjadi kesalahan');
     } finally {
@@ -290,7 +416,7 @@ export default function DeviceManagementPanel() {
       }
       toast.success('Perangkat berhasil dihapus');
       setDeleteTarget(null);
-      fetchDevices();
+      fetchDevicesAndGeofences();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Terjadi kesalahan');
     } finally {
@@ -303,14 +429,14 @@ export default function DeviceManagementPanel() {
     <div className="flex flex-col gap-4 p-4 sm:p-6 overflow-y-auto flex-1 min-h-0">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <MapPin className="w-5 h-5 text-primary" />
           <h2 className="text-lg font-semibold">Manajemen Perangkat</h2>
           <Badge variant="secondary" className="text-xs">
             {devices.length} perangkat
           </Badge>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <div className="relative flex-1 sm:w-64">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
             <Input
@@ -320,6 +446,19 @@ export default function DeviceManagementPanel() {
               className="pl-9 h-9"
             />
           </div>
+          <Button
+            variant="outline"
+            size="sm"
+            className="gap-1.5 border-violet-500/40 text-violet-600 hover:bg-violet-500/10"
+            onClick={() => {
+              setGfTargetDeviceId(null);
+              setGfInitialShape('polygon');
+              setGfDialogOpen(true);
+            }}
+          >
+            <Hexagon className="w-4 h-4" />
+            Buat Geofence Poligon
+          </Button>
           <Button onClick={openCreate} size="sm" className="gap-1.5">
             <Plus className="w-4 h-4" />
             Tambah Perangkat
@@ -348,7 +487,9 @@ export default function DeviceManagementPanel() {
         <div className="flex flex-col items-center justify-center py-16 text-muted-foreground">
           <Truck className="w-12 h-12 mb-3 opacity-30" />
           <p className="text-sm font-medium">Tidak ada perangkat ditemukan</p>
-          <p className="text-xs mt-1">Coba ubah kata kunci pencarian atau tambahkan perangkat baru</p>
+          <p className="text-xs mt-1">
+            Coba ubah kata kunci pencarian atau tambahkan perangkat baru
+          </p>
         </div>
       )}
 
@@ -360,41 +501,49 @@ export default function DeviceManagementPanel() {
             <Table>
               <TableHeader>
                 <TableRow className="bg-muted/50">
-                  <TableHead className="w-44">Nama</TableHead>
+                  <TableHead className="w-48">Nama Perangkat</TableHead>
                   <TableHead className="w-28">User</TableHead>
-                  <TableHead className="w-24">Tipe</TableHead>
-                  <TableHead className="w-20">Status</TableHead>
+                  <TableHead className="w-24">Status</TableHead>
+                  <TableHead className="w-64">Aktifasi Poligon & Geofence</TableHead>
                   <TableHead className="hidden xl:table-cell">IMEI</TableHead>
-                  <TableHead className="hidden xl:table-cell">No. HP</TableHead>
-                  <TableHead className="w-28 text-right">Aksi</TableHead>
+                  <TableHead className="w-36 text-right">Aksi</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {filteredDevices.map((device) => {
                   const typeIcon = typeIcons[device.type] || <Package className="w-4 h-4" />;
                   const statusCfg = statusConfig[device.status] || statusConfig.offline;
+                  const deviceGeofences = device.geofences || [];
+                  const polygonZones = deviceGeofences.filter((g) => g.shape === 'polygon');
+                  const circleZones = deviceGeofences.filter((g) => g.shape !== 'polygon');
+
                   return (
                     <TableRow key={device.id} className="group">
                       <TableCell>
                         <div className="flex items-center gap-2.5">
                           <div
                             className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0"
-                            style={{ backgroundColor: device.iconColor + '18', color: device.iconColor }}
+                            style={{
+                              backgroundColor: device.iconColor + '18',
+                              color: device.iconColor,
+                            }}
                           >
                             {typeIcon}
                           </div>
                           <div>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <p className="font-medium text-sm">{device.name}</p>
-                              <Badge variant="outline" className="text-[10px] font-mono border-primary/30 text-primary px-1.5 py-0 h-4">
+                              <Badge
+                                variant="outline"
+                                className="text-[10px] font-mono border-primary/30 text-primary px-1.5 py-0 h-4"
+                              >
                                 {device.model || 'FMC920'}
                               </Badge>
                             </div>
-                            {device._count && device._count.alerts > 0 && (
-                              <p className="text-[11px] text-destructive">
-                                {device._count.alerts} notifikasi belum dibaca
-                              </p>
-                            )}
+                            <p className="text-[11px] text-muted-foreground">
+                              {typeLabels[device.type] || device.type}
+                              {device.fleet ? ` · Armada: ${device.fleet.name}` : ''}
+                            </p>
                           </div>
                         </div>
                       </TableCell>
@@ -406,25 +555,85 @@ export default function DeviceManagementPanel() {
                         )}
                       </TableCell>
                       <TableCell>
-                        <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
-                          {typeIcon}
-                          {typeLabels[device.type] || device.type}
-                        </div>
-                      </TableCell>
-                      <TableCell>
                         <Badge variant="secondary" className={`gap-1 ${statusCfg.className}`}>
                           {statusCfg.icon}
                           {statusCfg.label}
                         </Badge>
                       </TableCell>
-                      <TableCell className="text-muted-foreground text-sm font-mono">
+
+                      {/* Aktifasi Poligon & Geofence Column */}
+                      <TableCell>
+                        <div className="flex flex-col gap-1.5">
+                          {deviceGeofences.length === 0 ? (
+                            <span className="text-xs text-muted-foreground/70">
+                              Belum ada poligon/zona aktif
+                            </span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {deviceGeofences.map((gf) => {
+                                const isPoly = gf.shape === 'polygon';
+                                return (
+                                  <div
+                                    key={gf.id}
+                                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] ${
+                                      gf.active
+                                        ? isPoly
+                                          ? 'bg-violet-500/10 border-violet-500/30 text-violet-700 dark:text-violet-300'
+                                          : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+                                        : 'bg-muted/40 border-border text-muted-foreground'
+                                    }`}
+                                  >
+                                    {isPoly ? (
+                                      <Hexagon className="w-3 h-3 shrink-0" />
+                                    ) : (
+                                      <Circle className="w-3 h-3 shrink-0" />
+                                    )}
+                                    <span className="truncate max-w-[110px] font-medium">
+                                      {gf.name}
+                                    </span>
+                                    <Switch
+                                      checked={gf.active}
+                                      onCheckedChange={(checked) =>
+                                        handleToggleGeofenceActive(gf, checked)
+                                      }
+                                      className="scale-75"
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-6 text-[10px] px-2 gap-1 border-violet-500/30 text-violet-600 hover:bg-violet-500/10"
+                              onClick={() => setPolygonDevice(device)}
+                            >
+                              <Hexagon className="w-3 h-3" />
+                              Aktifasi Poligon ({polygonZones.length} Poligon, {circleZones.length}{' '}
+                              Lingkaran)
+                            </Button>
+                          </div>
+                        </div>
+                      </TableCell>
+
+                      <TableCell className="hidden xl:table-cell text-muted-foreground text-sm font-mono">
                         {device.imei || '-'}
                       </TableCell>
-                      <TableCell className="text-muted-foreground text-sm">
-                        {device.phoneNumber || '-'}
-                      </TableCell>
                       <TableCell className="text-right">
-                        <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 text-xs gap-1 border-violet-500/30 text-violet-600 hover:bg-violet-500/10"
+                            onClick={() => setPolygonDevice(device)}
+                            title="Kelola & Aktifkan Poligon Geofence"
+                          >
+                            <Hexagon className="w-3.5 h-3.5" />
+                            <span className="hidden lg:inline">Poligon</span>
+                          </Button>
                           <Button
                             variant="ghost"
                             size="icon"
@@ -455,20 +664,28 @@ export default function DeviceManagementPanel() {
             {filteredDevices.map((device) => {
               const typeIcon = typeIcons[device.type] || <Package className="w-4 h-4" />;
               const statusCfg = statusConfig[device.status] || statusConfig.offline;
+              const deviceGeofences = device.geofences || [];
+
               return (
                 <div key={device.id} className="rounded-lg border bg-card p-4 space-y-3">
                   <div className="flex items-start justify-between">
                     <div className="flex items-center gap-2.5">
                       <div
                         className="w-10 h-10 rounded-lg flex items-center justify-center shrink-0"
-                        style={{ backgroundColor: device.iconColor + '18', color: device.iconColor }}
+                        style={{
+                          backgroundColor: device.iconColor + '18',
+                          color: device.iconColor,
+                        }}
                       >
                         {typeIcon}
                       </div>
                       <div>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <p className="font-medium text-sm">{device.name}</p>
-                          <Badge variant="outline" className="text-[9px] font-mono border-primary/30 text-primary px-1.5 py-0 h-3.5">
+                          <Badge
+                            variant="outline"
+                            className="text-[9px] font-mono border-primary/30 text-primary px-1.5 py-0 h-3.5"
+                          >
                             {device.model || 'FMC920'}
                           </Badge>
                         </div>
@@ -478,25 +695,58 @@ export default function DeviceManagementPanel() {
                         </div>
                       </div>
                     </div>
-                    <Badge variant="secondary" className={`gap-1 text-[11px] ${statusCfg.className}`}>
+                    <Badge
+                      variant="secondary"
+                      className={`gap-1 text-[11px] ${statusCfg.className}`}
+                    >
                       {statusCfg.icon}
                       {statusCfg.label}
                     </Badge>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div>
-                      <span className="text-muted-foreground">User: </span>
-                      <span>{device.user?.name || '-'}</span>
+                  {/* Mobile Polygon & Geofence Activation Box */}
+                  <div className="p-2.5 rounded-lg border bg-violet-500/5 border-violet-500/20 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-violet-700 dark:text-violet-300 flex items-center gap-1.5">
+                        <Hexagon className="w-3.5 h-3.5" />
+                        Geofence & Poligon ({deviceGeofences.length})
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 text-[10px] px-2 border-violet-500/40 text-violet-600"
+                        onClick={() => setPolygonDevice(device)}
+                      >
+                        Kelola / Aktifkan
+                      </Button>
                     </div>
-                    <div>
-                      <span className="text-muted-foreground">IMEI: </span>
-                      <span className="font-mono">{device.imei || '-'}</span>
-                    </div>
-                    <div>
-                      <span className="text-muted-foreground">No. HP: </span>
-                      <span>{device.phoneNumber || '-'}</span>
-                    </div>
+                    {deviceGeofences.length > 0 && (
+                      <div className="space-y-1">
+                        {deviceGeofences.map((gf) => (
+                          <div
+                            key={gf.id}
+                            className="flex items-center justify-between text-xs bg-background/80 px-2 py-1 rounded border"
+                          >
+                            <span className="flex items-center gap-1.5 truncate">
+                              {gf.shape === 'polygon' ? (
+                                <Hexagon className="w-3 h-3 text-violet-500 shrink-0" />
+                              ) : (
+                                <Circle className="w-3 h-3 text-rose-500 shrink-0" />
+                              )}
+                              <span className="truncate">{gf.name}</span>
+                            </span>
+                            <Switch
+                              checked={gf.active}
+                              onCheckedChange={(checked) =>
+                                handleToggleGeofenceActive(gf, checked)
+                              }
+                              className="scale-75"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-end gap-1 pt-1 border-t">
@@ -526,8 +776,199 @@ export default function DeviceManagementPanel() {
         </>
       )}
 
-      {/* Create / Edit Dialog */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      {/* Dedicated Polygon & Geofence Activation Modal per Device */}
+      <Dialog
+        open={!!polygonDevice && !gfDialogOpen}
+        onOpenChange={(open) => {
+          if (!open && !gfDialogOpen) setPolygonDevice(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <Hexagon className="w-5 h-5 text-violet-600" />
+              <span>Aktifasi Poligon & Geofence — {polygonDevice?.name}</span>
+            </DialogTitle>
+          </DialogHeader>
+
+          {polygonDevice && (
+            <div className="space-y-4 py-2 max-h-[65vh] overflow-y-auto">
+              {/* Quick Create New Polygon / Circle for this Device */}
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="gap-1.5 bg-violet-600 hover:bg-violet-700 text-white text-xs"
+                  onClick={() => {
+                    setGfTargetDeviceId(polygonDevice.id);
+                    setGfInitialShape('polygon');
+                    setGfDialogOpen(true);
+                  }}
+                >
+                  <Hexagon className="w-4 h-4" />
+                  + Buat Poligon Baru
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="gap-1.5 border-rose-500/40 text-rose-600 hover:bg-rose-500/10 text-xs"
+                  onClick={() => {
+                    setGfTargetDeviceId(polygonDevice.id);
+                    setGfInitialShape('circle');
+                    setGfDialogOpen(true);
+                  }}
+                >
+                  <Circle className="w-4 h-4" />
+                  + Buat Lingkaran Baru
+                </Button>
+              </div>
+
+              {/* Assigned Geofences on this Device */}
+              <div className="space-y-2">
+                <Label className="text-xs font-semibold">
+                  Zona Geofence Terhubung pada {polygonDevice.name} (
+                  {polygonDevice.geofences?.length || 0})
+                </Label>
+                {!polygonDevice.geofences || polygonDevice.geofences.length === 0 ? (
+                  <div className="p-4 rounded-lg border border-dashed text-center text-xs text-muted-foreground">
+                    Belum ada zona Poligon atau Lingkaran pada perangkat ini.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {polygonDevice.geofences.map((gf) => {
+                      const isPoly = gf.shape === 'polygon';
+                      const vCount = Array.isArray(gf.coordinates) ? gf.coordinates.length : 0;
+                      return (
+                        <div
+                          key={gf.id}
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-lg border bg-card"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                                isPoly
+                                  ? 'bg-violet-500/15 text-violet-600'
+                                  : 'bg-rose-500/15 text-rose-600'
+                              }`}
+                            >
+                              {isPoly ? (
+                                <Hexagon className="w-4 h-4" />
+                              ) : (
+                                <Circle className="w-4 h-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <p className="text-xs font-semibold truncate">{gf.name}</p>
+                                <Badge variant="outline" className="text-[9px] h-4 px-1.5">
+                                  {isPoly ? `Poligon (${vCount} titik)` : `Lingkaran (${gf.radius}m)`}
+                                </Badge>
+                              </div>
+                              <p className="text-[10px] text-muted-foreground">
+                                Pemicu: {gf.type} · Status:{' '}
+                                <span
+                                  className={
+                                    gf.active ? 'text-emerald-600 font-semibold' : 'text-gray-500'
+                                  }
+                                >
+                                  {gf.active ? 'Aktif' : 'Nonaktif'}
+                                </span>
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7"
+                              title="Lihat di Peta"
+                              onClick={() => {
+                                setFocusedGeofenceId(gf.id);
+                                setPolygonDevice(null);
+                                setActiveNavTab('monitor');
+                              }}
+                            >
+                              <Eye className="w-3.5 h-3.5 text-primary" />
+                            </Button>
+                            <Switch
+                              checked={gf.active}
+                              onCheckedChange={(checked) =>
+                                handleToggleGeofenceActive(gf, checked)
+                              }
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Other Available Polygons & Circles to Activate on this Device */}
+              {(() => {
+                const otherZones = allGeofences.filter((g) => g.deviceId !== polygonDevice.id);
+                if (otherZones.length === 0) return null;
+                return (
+                  <div className="space-y-2 pt-2 border-t">
+                    <Label className="text-xs font-semibold text-muted-foreground">
+                      Hubungkan & Aktifkan dari Zona Poligon / Lingkaran Lainnya (
+                      {otherZones.length})
+                    </Label>
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                      {otherZones.map((gf) => {
+                        const isPoly = gf.shape === 'polygon';
+                        return (
+                          <div
+                            key={gf.id}
+                            className="flex items-center justify-between gap-2 p-2 rounded-lg border bg-muted/20"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isPoly ? (
+                                <Hexagon className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                              ) : (
+                                <Circle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                              )}
+                              <span className="text-xs font-medium truncate">{gf.name}</span>
+                              <Badge variant="secondary" className="text-[9px] h-4 px-1">
+                                {isPoly ? 'Poligon' : 'Lingkaran'}
+                              </Badge>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 text-[10px] px-2.5 border-violet-500/40 text-violet-600 hover:bg-violet-500/10"
+                              onClick={() =>
+                                handleAssignGeofenceToDevice(gf, polygonDevice.id, true)
+                              }
+                            >
+                              Aktifkan di Perangkat Ini
+                            </Button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setPolygonDevice(null)}>
+              Tutup
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Create / Edit Device Dialog */}
+      <Dialog open={dialogOpen && !gfDialogOpen} onOpenChange={(open) => {
+        if (!open && !gfDialogOpen) setDialogOpen(false);
+      }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
@@ -535,18 +976,24 @@ export default function DeviceManagementPanel() {
             </DialogTitle>
           </DialogHeader>
 
-          <div className="space-y-4 py-2 max-h-[60vh] overflow-y-auto">
+          <div className="space-y-4 py-2 max-h-[65vh] overflow-y-auto">
             {/* Teltonika Hardware Model Dropdown */}
             {(() => {
               const selectedModelInfo = getTeltonikaModel(form.model);
               return (
                 <div className="space-y-1.5 p-3 rounded-lg border bg-muted/20 border-primary/20">
                   <div className="flex items-center justify-between">
-                    <Label htmlFor="device-model" className="text-xs font-semibold flex items-center gap-1.5 text-primary">
+                    <Label
+                      htmlFor="device-model"
+                      className="text-xs font-semibold flex items-center gap-1.5 text-primary"
+                    >
                       <Cpu className="w-3.5 h-3.5" />
                       Jenis / Tipe / Seri Teltonika *
                     </Label>
-                    <Badge variant="outline" className="text-[9px] px-1.5 py-0 h-4 border-primary/40 text-primary">
+                    <Badge
+                      variant="outline"
+                      className="text-[9px] px-1.5 py-0 h-4 border-primary/40 text-primary"
+                    >
                       {selectedModelInfo.recommendedCodec}
                     </Badge>
                   </div>
@@ -559,7 +1006,9 @@ export default function DeviceManagementPanel() {
                         const isDefaultName =
                           !f.name ||
                           f.name === 'Teltonika FMC920' ||
-                          TELTONIKA_DEVICE_MODELS.some((m) => m.fullName === f.name || m.label === f.name);
+                          TELTONIKA_DEVICE_MODELS.some(
+                            (m) => m.fullName === f.name || m.label === f.name
+                          );
 
                         return {
                           ...f,
@@ -595,12 +1044,12 @@ export default function DeviceManagementPanel() {
                     </SelectContent>
                   </Select>
 
-                  {/* Model details badge strip */}
                   <div className="pt-1 text-[11px] space-y-1 text-muted-foreground">
                     <p className="line-clamp-2 leading-tight">{selectedModelInfo.description}</p>
                     <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-muted text-[9px] font-medium text-foreground">
-                        <Radio className="w-2.5 h-2.5 text-primary" /> {selectedModelInfo.connectivity}
+                        <Radio className="w-2.5 h-2.5 text-primary" />{' '}
+                        {selectedModelInfo.connectivity}
                       </span>
                       {selectedModelInfo.hasBle && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-muted text-[9px] font-medium text-foreground">
@@ -631,6 +1080,70 @@ export default function DeviceManagementPanel() {
                 value={form.name}
                 onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
               />
+            </div>
+
+            {/* Aktifasi Poligon & Geofence inside Device Form */}
+            <div className="space-y-2 p-3 rounded-lg border bg-violet-500/5 border-violet-500/20">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold flex items-center gap-1.5 text-violet-700 dark:text-violet-300">
+                  <Hexagon className="w-3.5 h-3.5" />
+                  Aktifasi Zona Poligon & Lingkaran ({form.geofenceIds.length} dipilih)
+                </Label>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-6 text-[10px] px-2 border-violet-500/40 text-violet-600"
+                  onClick={() => {
+                    setGfTargetDeviceId(editingDevice?.id || null);
+                    setGfInitialShape('polygon');
+                    setGfDialogOpen(true);
+                  }}
+                >
+                  + Poligon Baru
+                </Button>
+              </div>
+              <div className="max-h-36 overflow-y-auto rounded-md border bg-background divide-y">
+                {allGeofences.length === 0 ? (
+                  <div className="p-3 text-center text-xs text-muted-foreground">
+                    Belum ada zona geofence. Klik &ldquo;+ Poligon Baru&rdquo; untuk membuat.
+                  </div>
+                ) : (
+                  allGeofences.map((gf) => {
+                    const isSelected = form.geofenceIds.includes(gf.id);
+                    const isPoly = gf.shape === 'polygon';
+                    return (
+                      <button
+                        key={gf.id}
+                        type="button"
+                        onClick={() => toggleFormGeofence(gf.id)}
+                        className={`w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-muted/50 transition-colors cursor-pointer ${
+                          isSelected ? 'bg-violet-500/10' : ''
+                        }`}
+                      >
+                        <div
+                          className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                            isSelected
+                              ? 'bg-violet-600 border-violet-600 text-white'
+                              : 'border-muted-foreground/40'
+                          }`}
+                        >
+                          {isSelected && <Check className="w-3 h-3" />}
+                        </div>
+                        {isPoly ? (
+                          <Hexagon className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                        ) : (
+                          <Circle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                        )}
+                        <span className="text-xs font-medium flex-1 truncate">{gf.name}</span>
+                        <Badge variant="outline" className="text-[9px] h-4 px-1.5">
+                          {isPoly ? 'Poligon' : 'Lingkaran'}
+                        </Badge>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>
 
             <div className="space-y-2">
@@ -701,25 +1214,17 @@ export default function DeviceManagementPanel() {
                     className="w-8 h-8 rounded-full border-2 transition-all hover:scale-110"
                     style={{
                       backgroundColor: color,
-                      borderColor: form.iconColor === color ? 'var(--foreground)' : 'transparent',
-                      boxShadow: form.iconColor === color ? `0 0 0 2px var(--background), 0 0 0 4px ${color}` : 'none',
+                      borderColor:
+                        form.iconColor === color ? 'var(--foreground)' : 'transparent',
+                      boxShadow:
+                        form.iconColor === color
+                          ? `0 0 0 2px var(--background), 0 0 0 4px ${color}`
+                          : 'none',
                     }}
                     onClick={() => setForm((f) => ({ ...f, iconColor: color }))}
                     aria-label={`Pilih warna ${color}`}
                   />
                 ))}
-              </div>
-              <div className="flex items-center gap-2 mt-2">
-                <Label htmlFor="custom-color" className="text-xs text-muted-foreground shrink-0">
-                  Kustom:
-                </Label>
-                <Input
-                  id="custom-color"
-                  type="color"
-                  value={form.iconColor}
-                  onChange={(e) => setForm((f) => ({ ...f, iconColor: e.target.value }))}
-                  className="h-8 w-16 p-1 cursor-pointer"
-                />
               </div>
             </div>
 
@@ -750,7 +1255,7 @@ export default function DeviceManagementPanel() {
                 placeholder="Catatan tambahan (opsional)"
                 value={form.notes}
                 onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))}
-                rows={3}
+                rows={2}
               />
             </div>
           </div>
@@ -770,6 +1275,25 @@ export default function DeviceManagementPanel() {
         </DialogContent>
       </Dialog>
 
+      {/* Geofence Creation Dialog triggered from Device Management */}
+      <GeofenceDialog
+        open={gfDialogOpen}
+        onOpenChange={setGfDialogOpen}
+        initialShape={gfInitialShape}
+        defaultDeviceId={gfTargetDeviceId}
+        onSuccess={(created) => {
+          fetchDevicesAndGeofences();
+          if (dialogOpen && created?.id) {
+            setForm((prev) => ({
+              ...prev,
+              geofenceIds: prev.geofenceIds.includes(created.id)
+                ? prev.geofenceIds
+                : [...prev.geofenceIds, created.id],
+            }));
+          }
+        }}
+      />
+
       {/* Delete Confirmation */}
       <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}>
         <AlertDialogContent>
@@ -777,8 +1301,9 @@ export default function DeviceManagementPanel() {
             <AlertDialogTitle>Hapus Perangkat</AlertDialogTitle>
             <AlertDialogDescription>
               Apakah Anda yakin ingin menghapus perangkat{' '}
-              <span className="font-semibold text-foreground">{deleteTarget?.name}</span>? 
-              Semua data lokasi, geofence, dan notifikasi terkait juga akan dihapus. Tindakan ini tidak dapat dibatalkan.
+              <span className="font-semibold text-foreground">{deleteTarget?.name}</span>? Semua
+              data lokasi, geofence, dan notifikasi terkait juga akan dihapus. Tindakan ini tidak
+              dapat dibatalkan.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

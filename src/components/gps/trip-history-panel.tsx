@@ -2,6 +2,13 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import L from 'leaflet';
+import {
+  isMapAlive,
+  safeFitBounds,
+  safeInvalidateSize,
+  safeRemoveMap,
+  safeSetView,
+} from '@/lib/leaflet-safe';
 import { useGPSStore } from '@/store/gps-store';
 import {
   Play,
@@ -116,6 +123,7 @@ export default function TripHistoryPanel() {
   // Map references
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const [mapVersion, setMapVersion] = useState(0);
   const routeLayerRef = useRef<L.Polyline | null>(null);
   const playbackTrailLayerRef = useRef<L.Polyline | null>(null);
   const startMarkerRef = useRef<L.Marker | null>(null);
@@ -247,14 +255,15 @@ export default function TripHistoryPanel() {
     L.control.zoom({ position: 'topright' }).addTo(map);
 
     mapRef.current = map;
+    setMapVersion((v) => v + 1);
 
     // Trigger multiple invalidateSize to ensure full map render across layout phases
-    const t1 = setTimeout(() => map.invalidateSize(), 100);
-    const t2 = setTimeout(() => map.invalidateSize(), 300);
-    const t3 = setTimeout(() => map.invalidateSize(), 600);
+    const t1 = setTimeout(() => safeInvalidateSize(map), 100);
+    const t2 = setTimeout(() => safeInvalidateSize(map), 300);
+    const t3 = setTimeout(() => safeInvalidateSize(map), 600);
 
     const resizeObserver = new ResizeObserver(() => {
-      map.invalidateSize();
+      safeInvalidateSize(map);
     });
     if (mapContainerRef.current) {
       resizeObserver.observe(mapContainerRef.current);
@@ -266,15 +275,22 @@ export default function TripHistoryPanel() {
       clearTimeout(t3);
       resizeObserver.disconnect();
       if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
-      map.remove();
+      safeRemoveMap(map);
       mapRef.current = null;
+      // Layers belonged to the removed map instance
+      routeLayerRef.current = null;
+      playbackTrailLayerRef.current = null;
+      startMarkerRef.current = null;
+      endMarkerRef.current = null;
+      carMarkerRef.current = null;
+      stopMarkersRef.current = [];
     };
   }, [devices.length, currentDeviceId]);
 
   // Update Map Route, Markers, and Bounds when activePoints change
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
 
     // Clear previous layers
     if (routeLayerRef.current) {
@@ -447,12 +463,12 @@ export default function TripHistoryPanel() {
     carMarkerRef.current = carMarker;
 
     // Zoom and center to route
-    map.fitBounds(fullRoute.getBounds(), { padding: [50, 50], maxZoom: 16 });
-  }, [activePoints, tripData, selectedTripId]);
+    safeFitBounds(map, fullRoute.getBounds(), { padding: [50, 50], maxZoom: 16 });
+  }, [activePoints, tripData, selectedTripId, mapVersion]);
 
   // Update vehicle position when currentIndex changes
   useEffect(() => {
-    if (activePoints.length === 0 || !carMarkerRef.current) return;
+    if (activePoints.length === 0 || !carMarkerRef.current || !isMapAlive(mapRef.current)) return;
     const pt = activePoints[currentIndex] || activePoints[0];
 
     carMarkerRef.current.setLatLng([pt.lat, pt.lng]);
@@ -470,8 +486,16 @@ export default function TripHistoryPanel() {
     }
 
     // Auto-follow map pan
-    if (autoFollow && mapRef.current) {
-      mapRef.current.panTo([pt.lat, pt.lng], { animate: true, duration: 0.2 });
+    if (autoFollow && isMapAlive(mapRef.current)) {
+      try {
+        const size = mapRef.current.getSize();
+        mapRef.current.panTo([pt.lat, pt.lng], {
+          animate: size.x > 0 && size.y > 0,
+          duration: 0.2,
+        });
+      } catch {
+        /* map not ready */
+      }
     }
   }, [currentIndex, activePoints, autoFollow]);
 
@@ -785,9 +809,7 @@ export default function TripHistoryPanel() {
                 <div
                   key={stop.id}
                   onClick={() => {
-                    if (mapRef.current) {
-                      mapRef.current.setView([stop.latitude, stop.longitude], 16, { animate: true });
-                    }
+                    safeSetView(mapRef.current, [stop.latitude, stop.longitude], 16, { animate: true });
                   }}
                   className="p-2.5 rounded-lg border text-xs cursor-pointer hover:bg-muted/50 border-border"
                 >

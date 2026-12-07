@@ -9,7 +9,35 @@ import { ResolvedDevice } from './device.service';
 
 const db = new PrismaClient();
 
+function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isPointInPolygon(lat: number, lng: number, polygon: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i][0],
+      yi = polygon[i][1];
+    const xj = polygon[j][0],
+      yj = polygon[j][1];
+
+    const intersect =
+      yi > lng !== yj > lng && lat < ((xj - xi) * (lng - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
 export class TelemetryService {
+  private lastZoneState = new Map<string, boolean>();
+
   /**
    * Persists normalized telemetry to DB & triggers realtime alerts / WebSocket broadcast
    */
@@ -49,6 +77,86 @@ export class TelemetryService {
         timestamp: telemetry.timestamp,
       },
     });
+
+    // Evaluate active Circle & Polygon Geofences for this device or its fleet
+    try {
+      const activeGeofences = await db.$queryRawUnsafe<
+        Array<{
+          id: string;
+          name: string;
+          shape: string | null;
+          latitude: number;
+          longitude: number;
+          radius: number;
+          coordinates: unknown;
+          type: string;
+          active: boolean;
+        }>
+      >(
+        updatedDevice.fleetId
+          ? `SELECT "id", "name", "shape", "latitude", "longitude", "radius", "coordinates", "type", "active"
+             FROM "Geofence"
+             WHERE "active" = true AND ("deviceId" = $1 OR "fleetId" = $2)`
+          : `SELECT "id", "name", "shape", "latitude", "longitude", "radius", "coordinates", "type", "active"
+             FROM "Geofence"
+             WHERE "active" = true AND "deviceId" = $1`,
+        ...(updatedDevice.fleetId ? [device.id, updatedDevice.fleetId] : [device.id])
+      );
+
+      for (const gf of activeGeofences) {
+        let isInside = false;
+        if (
+          gf.shape === 'polygon' &&
+          Array.isArray(gf.coordinates) &&
+          gf.coordinates.length >= 3
+        ) {
+          isInside = isPointInPolygon(
+            telemetry.gps.latitude,
+            telemetry.gps.longitude,
+            gf.coordinates as Array<[number, number]>
+          );
+        } else {
+          const dist = haversineMeters(
+            telemetry.gps.latitude,
+            telemetry.gps.longitude,
+            gf.latitude,
+            gf.longitude
+          );
+          isInside = dist <= gf.radius;
+        }
+
+        const stateKey = `${device.id}:${gf.id}`;
+        const prevInside = this.lastZoneState.get(stateKey);
+        this.lastZoneState.set(stateKey, isInside);
+
+        if (prevInside !== undefined && prevInside !== isInside) {
+          const shapeName = gf.shape === 'polygon' ? 'Poligon' : 'Lingkaran';
+          if (isInside && (gf.type === 'enter' || gf.type === 'both')) {
+            await db.alert.create({
+              data: {
+                deviceId: device.id,
+                geofenceId: gf.id,
+                type: 'geofence_enter',
+                message: `[GEOFENCE ${shapeName.toUpperCase()}] ${updatedDevice.name} memasuki zona "${gf.name}"`,
+                read: false,
+              },
+            });
+          } else if (!isInside && (gf.type === 'exit' || gf.type === 'both')) {
+            await db.alert.create({
+              data: {
+                deviceId: device.id,
+                geofenceId: gf.id,
+                type: 'geofence_exit',
+                message: `[GEOFENCE ${shapeName.toUpperCase()}] ${updatedDevice.name} keluar dari zona "${gf.name}"`,
+                read: false,
+              },
+            });
+          }
+        }
+      }
+    } catch (gfErr) {
+      console.warn('[TelemetryService] Geofence evaluation warning:', gfErr);
+    }
 
     // Check & Generate Alerts based on Teltonika priority and alarm events
     if (telemetry.priority === 2 || telemetry.alarmEvent?.type === 'sos') {
@@ -116,7 +224,9 @@ export class TelemetryService {
     ioServer.emit('location-updates', [positionUpdate]);
     ioServer.emit('device_status_change', { deviceId: device.id, status, batteryLevel });
 
-    console.log(`[TelemetryService] Telemetry saved for ${updatedDevice.name} [${device.model}] (${telemetry.gps.latitude.toFixed(5)}, ${telemetry.gps.longitude.toFixed(5)}) @ ${telemetry.gps.speed} km/h`);
+    console.log(
+      `[TelemetryService] Telemetry saved for ${updatedDevice.name} [${device.model}] (${telemetry.gps.latitude.toFixed(5)}, ${telemetry.gps.longitude.toFixed(5)}) @ ${telemetry.gps.speed} km/h`
+    );
   }
 }
 

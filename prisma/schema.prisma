@@ -9,17 +9,26 @@ datasource db {
 }
 
 model User {
-  id       String   @id @default(cuid())
-  name     String
-  email    String   @unique
-  password String   @default("")
-  role     String   @default("user") // super_admin, admin, user
-  active   Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id          String   @id @default(cuid())
+  username    String?
+  name        String
+  email       String   @unique
+  password    String   @default("")
+  role        String   @default("user") // super_admin, admin, user, or custom role code
+  accountType String   @default("end_user") // distributor, enterprise_user, end_user, virtual
+  parentId    String?
+  phone         String?
+  contacts      String?
+  countryRegion String?  @default("Indonesia | 62")
+  companyName   String?
+  permissions   Json?
+  isVirtual     Boolean  @default(false)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
-  devices  Device[]
-  markers  MapMarker[]
+  devices Device[]
+  markers MapMarker[]
 }
 
 model Fleet {
@@ -30,7 +39,8 @@ model Fleet {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  devices Device[]
+  devices   Device[]
+  geofences Geofence[]
 }
 
 model Device {
@@ -47,7 +57,15 @@ model Device {
   batteryLevel  Int      @default(100)
   phoneNumber   String?
   imei          String?
-  notes         String?
+  policeNumber  String?
+  vehicleGroup  String?
+  merk          String?
+  vehicleType   String?
+  stnkDate      String?
+  kirDate       String?
+  sensors        Json?
+  vehicleDetails Json?
+  notes          String?
   userId        String?
   fleetId       String?
   createdAt     DateTime @default(now())
@@ -64,16 +82,16 @@ model Device {
 }
 
 model LocationRecord {
-  id          String   @default(cuid())
-  deviceId    String
-  latitude    Float
-  longitude   Float
-  speed       Float    @default(0)
-  heading     Float    @default(0)
-  altitude    Float    @default(0)
-  batteryLevel Int     @default(100)
-  accuracy    Float    @default(0)
-  timestamp   DateTime @default(now())
+  id           String   @default(cuid())
+  deviceId     String
+  latitude     Float
+  longitude    Float
+  speed        Float    @default(0)
+  heading      Float    @default(0)
+  altitude     Float    @default(0)
+  batteryLevel Int      @default(100)
+  accuracy     Float    @default(0)
+  timestamp    DateTime @default(now())
 
   device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 
@@ -83,20 +101,26 @@ model LocationRecord {
 }
 
 model Geofence {
-  id        String   @id @default(cuid())
-  name      String
-  deviceId  String
-  latitude  Float
-  longitude Float
-  radius    Float    @default(500)
-  type      String   @default("both")
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
+  id          String   @id @default(cuid())
+  name        String
+  shape       String   @default("circle") // circle, polygon
+  deviceId    String?
+  fleetId     String?
+  latitude    Float
+  longitude   Float
+  radius      Float    @default(500)
+  coordinates Json?    // Array of [lat, lng] pairs for polygon
+  color       String   @default("#ef4444")
+  type        String   @default("both")   // enter, exit, both
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
 
-  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  alerts  Alert[]
+  device Device? @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  fleet  Fleet?  @relation(fields: [fleetId], references: [id], onDelete: SetNull)
+  alerts Alert[]
 
   @@index([deviceId])
+  @@index([fleetId])
 }
 
 model Alert {
@@ -108,7 +132,7 @@ model Alert {
   read       Boolean  @default(false)
   createdAt  DateTime @default(now())
 
-  device  Device  @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  device   Device    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
   geofence Geofence? @relation(fields: [geofenceId], references: [id], onDelete: SetNull)
 
   @@index([deviceId])
@@ -135,3 +159,60 @@ model MapMarker {
   @@index([userId])
 }
 
+model SavedRoute {
+  id                  String   @id @default(cuid())
+  name                String
+  notes               String?
+  originName          String
+  originLat           Float
+  originLng           Float
+  destName            String
+  destLat             Float
+  destLng             Float
+  waypoints           Json?
+  vehicleProfile      String   @default("truck")
+  distanceKm          Float    @default(0)
+  durationMinutes     Int      @default(0)
+  estimatedFuelLiters Float    @default(0)
+  routePoints         Json?
+  color               String   @default("#0ea5e9")
+  deviceId            String?
+  fleetId             String?
+  userId              String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([deviceId])
+  @@index([fleetId])
+  @@index([userId])
+}
+
+model UserRole {
+  id          String   @id @default(cuid())
+  code        String   @unique
+  name        String
+  description String?
+  color       String   @default("#3b82f6")
+  permissions Json     @default("[]")
+  isSystem    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Driver {
+  id            String   @id @default(cuid())
+  driverNo      String
+  name          String
+  licenseNo     String?
+  rfidCardNo    String?
+  kc208         String?
+  registerPlace String?
+  registerDate  String?
+  expiredDate   String?
+  phone         String?
+  status        String   @default("active")
+  fleetId       String?
+  userId        String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}

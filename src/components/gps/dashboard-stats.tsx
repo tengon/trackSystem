@@ -81,38 +81,36 @@ export default function DashboardStats() {
   };
 
   const gridCols = statCards.length <= 4
-    ? 'grid-cols-2 sm:grid-cols-4'
+    ? 'grid-cols-4'
     : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6';
 
   return (
-    <div className={`grid ${gridCols} gap-2`}>
+    <div className={`grid ${gridCols} gap-1.5 sm:gap-2`}>
       {statCards.map((card) => {
         const Icon = card.icon;
         const value = values[card.key] ?? 0;
         return (
           <div
             key={card.key}
-            className="group bg-background border rounded-lg p-2.5 sm:p-3 shadow-xs hover:shadow-md transition-all duration-200"
+            className="group bg-background border rounded-lg px-2 py-1.5 sm:px-3 sm:py-1.5 shadow-xs hover:shadow-sm transition-all duration-200"
           >
-            <div className="flex items-center gap-3 mb-1">
+            <div className="flex flex-col sm:flex-row items-center gap-0.5 sm:gap-2.5 text-center sm:text-left">
               {card.iconUrl ? (
-                <div className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center shrink-0">
+                <div className="w-5 h-5 sm:w-7 sm:h-7 flex items-center justify-center shrink-0">
                   <img
                     src={card.iconUrl}
                     alt={card.label}
-                    className="w-9 h-9 sm:w-10 sm:h-10 object-contain drop-shadow-xs transition-transform duration-200 group-hover:scale-110"
+                    className="w-5 h-5 sm:w-7 sm:h-7 object-contain drop-shadow-xs transition-transform duration-200 group-hover:scale-110"
                   />
                 </div>
               ) : Icon ? (
-                <div className={`w-9 h-9 sm:w-10 sm:h-10 rounded-md flex items-center justify-center ${card.bgColor || ''} ${card.color || ''}`}>
-                  <Icon className="w-5 h-5" />
+                <div className={`w-5 h-5 sm:w-7 sm:h-7 rounded-md flex items-center justify-center ${card.bgColor || ''} ${card.color || ''}`}>
+                  <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 </div>
-                
               ) : null}
-              <p className="text-xl sm:text-2xl font-bold tracking-tight">{value}{card.suffix || ''}</p>
-              <p className="text-[11px] text-muted-foreground mt-0.5 font-medium">{card.label}</p>
+              <p className="text-sm sm:text-lg font-bold tracking-tight leading-none">{value}{card.suffix || ''}</p>
+              <p className="text-[9px] sm:text-[11px] text-muted-foreground font-medium leading-tight truncate max-w-full">{card.label}</p>
             </div>
-            
           </div>
         );
       })}

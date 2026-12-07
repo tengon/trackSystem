@@ -23,10 +23,13 @@ export interface Device {
   imei: string | null;
   notes: string | null;
   userId: string | null;
+  fleetId?: string | null;
   createdAt: string;
   updatedAt: string;
   user?: DeviceUser;
-  _count?: { alerts: number };
+  fleet?: { id: string; name: string; color: string } | null;
+  geofences?: Geofence[];
+  _count?: { alerts: number; geofences?: number };
 }
 
 export interface LocationRecord {
@@ -45,14 +48,19 @@ export interface LocationRecord {
 export interface Geofence {
   id: string;
   name: string;
-  deviceId: string;
+  shape: 'circle' | 'polygon';
+  deviceId: string | null;
+  fleetId?: string | null;
   latitude: number;
   longitude: number;
   radius: number;
+  coordinates?: Array<[number, number]> | null;
+  color: string;
   type: string;
   active: boolean;
   createdAt: string;
-  device?: { name: string; type: string };
+  device?: { id: string; name: string; type: string } | null;
+  fleet?: { id: string; name: string; color: string } | null;
 }
 
 export interface MapMarkerItem {
@@ -111,6 +119,13 @@ export interface CurrentUser {
   role: string;
 }
 
+export interface GeofenceDrawMode {
+  active: boolean;
+  shape: 'circle' | 'polygon';
+  defaultDeviceId?: string | null;
+  defaultFleetId?: string | null;
+}
+
 interface GPSStore {
   // Auth
   isAuthenticated: boolean;
@@ -120,8 +135,8 @@ interface GPSStore {
   logout: () => void;
 
   // Navigation
-  activeNavTab: 'monitor' | 'report' | 'route' | 'device' | 'account' | 'fleet' | 'server-logs';
-  setActiveNavTab: (tab: 'monitor' | 'report' | 'route' | 'device' | 'account' | 'fleet' | 'server-logs') => void;
+  activeNavTab: 'monitor' | 'report' | 'route' | 'device' | 'account' | 'roles' | 'fleet' | 'server-logs';
+  setActiveNavTab: (tab: 'monitor' | 'report' | 'route' | 'device' | 'account' | 'roles' | 'fleet' | 'server-logs') => void;
 
   // Devices
   devices: Device[];
@@ -146,6 +161,13 @@ interface GPSStore {
   // Geofences
   geofences: Geofence[];
   setGeofences: (geofences: Geofence[]) => void;
+  addGeofence: (geofence: Geofence) => void;
+  updateGeofence: (geofence: Geofence) => void;
+  deleteGeofence: (id: string) => void;
+  focusedGeofenceId: string | null;
+  setFocusedGeofenceId: (id: string | null) => void;
+  geofenceDrawMode: GeofenceDrawMode | null;
+  setGeofenceDrawMode: (mode: GeofenceDrawMode | null) => void;
 
   // Map Markers
   markers: MapMarkerItem[];
@@ -183,6 +205,8 @@ export const useGPSStore = create<GPSStore>((set) => ({
     unreadCount: 0,
     locationHistory: [],
     geofences: [],
+    focusedGeofenceId: null,
+    geofenceDrawMode: null,
     markers: [],
     pendingRouteTarget: null,
     sidebarTab: 'devices',
@@ -210,6 +234,9 @@ export const useGPSStore = create<GPSStore>((set) => ({
               lastHeading: update.heading,
               batteryLevel: update.batteryLevel,
               status: update.speed > 2 ? 'online' : 'idle',
+              updatedAt: update.timestamp
+                ? new Date(update.timestamp).toISOString()
+                : new Date().toISOString(),
             }
           : d
       ),
@@ -231,6 +258,19 @@ export const useGPSStore = create<GPSStore>((set) => ({
   // Geofences
   geofences: [],
   setGeofences: (geofences) => set({ geofences }),
+  addGeofence: (geofence) => set((state) => ({ geofences: [geofence, ...state.geofences] })),
+  updateGeofence: (geofence) =>
+    set((state) => ({
+      geofences: state.geofences.map((g) => (g.id === geofence.id ? geofence : g)),
+    })),
+  deleteGeofence: (id) =>
+    set((state) => ({
+      geofences: state.geofences.filter((g) => g.id !== id),
+    })),
+  focusedGeofenceId: null,
+  setFocusedGeofenceId: (id) => set({ focusedGeofenceId: id }),
+  geofenceDrawMode: null,
+  setGeofenceDrawMode: (mode) => set({ geofenceDrawMode: mode }),
 
   // Map Markers
   markers: [],
